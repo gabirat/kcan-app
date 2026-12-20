@@ -289,6 +289,8 @@ async function register(){const n=$('nn').value.trim();if(!n){msg('Wpisz imię')
   if(S.enroll.state=='waiting'||$('regb').disabled)return;$('regb').disabled=true;$('regb').textContent='Uruchamiam…';
   const r=await post('/api/register',{name:n});if(!r){enKey='';enrollPanel()}}  // on success load() shows the steps
 function forget(id){if(confirm('Usunąć '+pn(id)+'? Telefon przestanie być wykrywany; historia i salda zostają.'))act('/api/forget',{id:id},'Usunięto')}
-load(true);setInterval(()=>{if(!document.hidden)load()},5000);  // no polling in the background: the radio is shared with Bluetooth
+// Every 8 s, never in the background: the radio is shared with Bluetooth, and the ESP32 asks phones
+// for their names in the quiet time between two polls (a request takes up to 5 s).
+load(true);setInterval(()=>{if(!document.hidden)load()},8000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)load()});
 </script></body></html>)HTML";

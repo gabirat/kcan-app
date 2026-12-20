@@ -686,13 +686,16 @@ static void httpHandle(HttpConn& k, size_t headerEnd) {
 
 uint32_t lastHttpMs = 0;
 bool webBusy() {                                     // page being loaded: keep the radio for Wi-Fi
-  if (millis() - lastHttpMs < 2000) return true;
+  // 1 s covers the requests of one page load; the page then polls every 8 s, which leaves ~7 s
+  // for a name request (up to 5.1 s). With 2 s / 5 s a phone on the page was not detected for
+  // 7 minutes (2026-12-20).
+  if (millis() - lastHttpMs < 1000) return true;
   for (HttpConn& k : conns)
     if (k.used) return true;
   return false;
 }
 
-bool webActive() { return webBusy() || millis() - lastHttpMs < 15000; }   // page open (polls every 5 s)
+bool webActive() { return webBusy() || millis() - lastHttpMs < 20000; }   // page open (polls every 8 s)
 
 static void httpClose(HttpConn& k) {
   lastHttpMs = millis();

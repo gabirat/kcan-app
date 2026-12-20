@@ -125,11 +125,12 @@ Known issue: GPIO18 → LV4 link measured broken on 2026-12-13 (STB held high by
   (3 connections; Arduino's WebServer served one at a time and waited 5 s on idle preconnects).
 - Wi-Fi and Bluetooth share one radio. While the page is loading, name requests are not started
   (a miss blocks the radio ~5 s, the page then took up to 10 s) and BLE scans at 30 ms / 300 ms.
-  While the page is in use (a request in the last 15 s) nobody goes absent
+  While the page is in use (a request in the last 20 s) nobody goes absent
   (`PresenceTracker::hold`): with heavy page use, a phone lying next to the ESP32 stopped
   answering name requests and its adverts were missed, and it went absent after 75 s. The absence clock
   restarts when the page is closed. Cost: someone who leaves while the page is in use is marked
-  absent only after that. The page polls `/api/state` every 5 s, and not at all while hidden.
+  absent only after that. The page polls `/api/state` every 8 s, and not at all while hidden;
+  name requests may start 1 s after the last request, so they get ~7 s of quiet radio.
 
 ## Web page and settlement (step 5, 2026-12-20)
 - Page `include/web_page.h` (one HTML file, no external resources, Polish), API `include/webapi.h`
