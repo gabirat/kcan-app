@@ -21,8 +21,10 @@ changing decoding or architecture). Car test-session checklist: `docs/car-sessio
   Hardware-specific code lives in `src/`.
 - Any new decoding must be verified against a real log in `logs/` (host test or replay), not
   only against community docs for other BMW models.
-- The ESP32 is powered from permanent 12 V in the car: power use when the car is off matters
-  (deep sleep, wake on CAN is planned).
+- In the car the ESP32 will be powered from ignition (KL15, fuse tap), not permanent 12 V
+  (decision 2026-12-20): zero draw when parked, but power is cut the moment the engine stops –
+  never assume a clean shutdown (open segment checkpointed every 10 s, recovered on boot).
+  The prototype still taps permanent 12 V at the radio: unplug it when leaving the car.
 
 ## Hardware
 - ESP32-WROOM-32 DevKit (CP2102), Arduino framework via PlatformIO.
@@ -45,7 +47,7 @@ changing decoding or architecture). Car test-session checklist: `docs/car-sessio
   frames in the car.
 - VCC 5.1 V from a step-down (the DevKit 5V pin gives only ~4.7 V); BAT 12 V via 220 Ω.
 - Known HW issue: GPIO18 → LV4 link was measured broken (STB held high by shifter pull-up).
-  Must be fixed before implementing transceiver sleep / wake-up.
+  Only matters for transceiver sleep / wake-up, which the KL15 supply makes unnecessary.
 
 ## Decoded K-CAN (verified on this car, log 2026-12-20)
 | ID | Bytes | Meaning |
@@ -163,11 +165,16 @@ in Arduino-ESP32 3.x). Replay on the real ESP32 not yet re-run.
    registering / removing people, redesign (timeline, bottom sheets with swipe-to-close).
    Tested with an Android phone and an iPhone on the desk. Memory fixed: 8-bit heap ≥ 25 KB with
    a phone using the page; nobody goes absent while the page is in use. Open: in the car.
-6. Power: deep sleep with wake on CAN activity (TJA1055 INH/sleep) – after the GPIO18 fix.
+6. Power from ignition (KL15) instead of deep sleep (decision 2026-12-20, see docs/decisions.md):
+   mini fuse tap on a KL15 fuse (0 V in key position 1, 12 V in position 2), 1–2 A fuse on the
+   ESP32 branch; checkpoint every 10 s (done). Open: wire it, then the car-session checks in
+   docs/car-sessions.md (reboot while cranking, recovery after engine off, page with ignition
+   on and engine off), and confirm in the TJA1055 datasheet that an unpowered transceiver does
+   not load the bus.
 
 ## Decisions (short)
 Phones detected via BLE IRK (passive) + Classic BT name request to each phone's address (Android + iOS) · data offline on ESP32, plain web page
-over its own Wi-Fi (no app, no Web Bluetooth/PWA) · fuel from DME counter 0x1D0 · constant
-12 V + deep sleep · several phones present → split equally · refuel detected by tank jump,
+over its own Wi-Fi (no app, no Web Bluetooth/PWA) · fuel from DME counter 0x1D0 · powered
+from ignition (KL15), no deep sleep · several phones present → split equally · refuel detected by tank jump,
 amount entered on the web page · device only shows balances, settling in Tricount · final
 mount behind the glovebox near the junction box · K-CAN only, never transmit.

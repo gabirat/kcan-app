@@ -7,7 +7,7 @@ Car: BMW E87 116i, 2006 (pre-03/2007 → K-line on OBD, no CAN on OBD port).
 | 1 | Who's in the car | Phone detection over BLE using each phone's IRK (one-time pairing with ESP32), Android + iOS; fully passive afterwards |
 | 2 | UI / data | Data offline on ESP32; plain web page served by ESP32 over its own Wi-Fi hotspot (no native app, no Web Bluetooth) |
 | 3 | Fuel per trip | DME fuel-consumption counter from K-CAN: **0x1D0 bytes 4–5** (found 2026-12-20, see below) |
-| 4 | Power | Constant 12 V (KL30 fuse tap) + deep sleep, wake on CAN activity |
+| 4 | Power | **Ignition (KL15) fuse tap** (2026-12-20). Earlier plan: constant 12 V + deep sleep with wake on CAN – dropped, see "Power supply" |
 | 5 | Several phones present | Travelling together → cost split equally among all detected phones |
 | 6 | Fuel price | Device detects refuel (tank level jump); refueler enters amount paid on web page |
 | 7 | Settlement | Device only displays balances; settling done externally in Tricount. **Each refuel payment is split among people in proportion to the fuel burnt since the previous refuel** (2026-12-20) – no litre calibration or price per litre needed |
@@ -213,14 +213,14 @@ Implemented in `include/trips.h` (2026-12-20):
 | Grace | Changes within **90 s** of trip start relabel the first segment instead of splitting (phones are found after the start) |
 | Tank | Counter of refuels seen (0 = tank before the first detected refuel); each segment stores its tank number, cost = litres × price of that tank |
 | Odometer | 0x330 snapshot at boundaries: 1 km resolution, up to 10 s old |
-| Storage | LittleFS (`spiffs` partition, 896 KB with `huge_app.csv`) at `/littlefs`: `trips.bin` append-only log of 48-byte records (magic + CRC32, segments and refuels); `open.bin` checkpoint of the open segment, replaced atomically (write tmp + rename) every **30 s** |
-| Power loss | On boot the checkpoint is appended as a "recovered" segment; at most ~30 s of fuel lost (simulated: 0.07 L at motorway load). Torn appends are skipped by resyncing on magic + CRC |
+| Storage | LittleFS (`spiffs` partition, 896 KB with `huge_app.csv`) at `/littlefs`: `trips.bin` append-only log of 48-byte records (magic + CRC32, segments and refuels); `open.bin` checkpoint of the open segment, replaced atomically (write tmp + rename) every **10 s** (30 s until the KL15 decision) |
+| Power loss | On boot the checkpoint is appended as a "recovered" segment; at most ~10 s of fuel lost. With KL15 power this happens at **every** engine stop: the trip ends as a recovered segment on the next boot. Torn appends are skipped by resyncing on magic + CRC |
 | Not persisted | Current presence (BLE re-detects after reboot, grace covers it); pending changes |
 
 Measured on the ESP32 (replay, 2026-12-20): a LittleFS append / checkpoint blocks for up to
 ~125 ms. UART and TWAI ISRs are not in IRAM (Arduino sdkconfig), so during a write the UART FIFO
 (128 B) and the TWAI RX FIFO (64 B ≈ 5 frames) overflow. In the car this means a few lost K-CAN
-frames per write (~1 per 30 s while driving) – fuel is unaffected because 0x1D0 is a cumulative
+frames per write (~1 per 10 s while driving) – fuel is unaffected because 0x1D0 is a cumulative
 counter. After a UART FIFO overflow the ESP32 sometimes re-delivers the last ~128 bytes
 (duplicate lines, valid CRC) - a duplicated 0x1D0 would be counted twice. Replay protects itself
 with a CRC per line and drops frames that are not newer than the previous one. If frame loss ever matters: fewer writes,
@@ -236,6 +236,25 @@ separate task does not help, the flash write disables the cache for the ISR on b
 `huge_app.csv` since step 4 (2026-12-20): Bluedroid brings the app to 1.19 MB (90 % of the
 default 1.25 MB slot), Wi-Fi + web server will not fit. 3 MB app, **no OTA**, 896 KB LittleFS
 (≈ 18 000 records). Changing the partition table wipes LittleFS.
+
+## Power supply (decision 2026-12-20)
+Power from ignition (KL15) through a mini fuse tap, instead of permanent 12 V + deep sleep with
+wake on CAN:
+- Deep sleep would need the GPIO18 fix, TJA1055 INH wired to a wake pin (12 V → divider) and
+  sleep logic. The DevKit board (AMS1117 regulator, CP2102, LED) and the 12→5 V step-down would
+  still draw an estimated several mA, not measured, so hardware changes would be needed too. Today
+  the board draws ~40–60 mA with the car off (~1–1.5 Ah a day).
+- The radio here works without the key (its own mode on KL30), so no KL R wire was found; a KL R
+  fuse would let the ESP32 close the trip itself, KL15 does not.
+- Consequences: no clean shutdown – power goes with the engine, so the last segment is recovered
+  from the 10 s checkpoint on the next boot (≤ 10 s of fuel lost, hundredths of a litre at
+  idle). The page only works with the key in position 2 (ignition on, engine off is enough), so
+  the refuel amount is entered before the key comes out, or at the next start. A cranking dip may
+  reboot the ESP32 (~2 s); the 90 s grace at trip start covers it.
+- Fuse tap: a KL15 fuse (0 V in key position 1, 12 V in position 2), 1–2 A fuse on the ESP32
+  branch, tap oriented so both circuits stay fused.
+- To confirm: an unpowered TJA1055 must not load K-CAN while the bus is still awake after the
+  ignition is off (datasheet).
 
 ## Open items
 - Advert rate of each phone (`!trace`). Samsung A55 (2026-12-20, 10 cm from the ESP32): locked =

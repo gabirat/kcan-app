@@ -159,7 +159,8 @@ inline void addShares(const Segment& s, uint64_t perPerson[kMaxPeople], uint64_t
 struct TripConfig {
   uint32_t debounceS = 30;     // a presence change must hold this long to split a segment
   uint32_t graceS = 90;        // changes within this time after trip start relabel segment 1
-  uint32_t checkpointS = 30;   // save the open segment at most this often
+  uint32_t checkpointS = 10;   // save the open segment at most this often (power is cut with the
+                               // ignition: up to this much of the last segment is lost)
   uint32_t failedStartS = 10;  // close a trip whose engine never ran after this long w/o fuel
 };
 

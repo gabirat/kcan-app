@@ -58,8 +58,14 @@ Run `pio device monitor`; `!poll log` prints every name request, `!people` the s
       Desk (2026-12-20): with heavy page use the phone stopped answering, so presence is now held
       while the page is in use. In the car: does someone who arrives while the page is open get
       detected? Occasional page loads still hang for several seconds.
-- [ ] Power draw with the car off (scanning, polling and the hotspot must stop 10 min after the key
-      is out and no trip is open; with a phone on the hotspot scanning goes on).
+- [ ] KL15 supply (decision 2026-12-20, fuse tap):
+  - [ ] find the fuse with the multimeter: 0 V in key position 1, 12 V in position 2;
+  - [ ] cranking: does the ESP32 reboot (`# reset reason` at boot)? Presence still right after the
+        start?
+  - [ ] engine off: next boot shows a "recovered" segment with the end of the trip (`!dump`);
+  - [ ] ignition on, engine off: hotspot + page work, a refuel amount can be entered;
+  - [ ] K-CAN still fine for the other modules after the ignition is off, with the ESP32
+        unpowered (no errors on the dashboard / radio).
 - [ ] Web page in the car: captive portal pops up (Android + iPhone), a real refuel detected and
       shown, payment entered, balances.
 - [ ] Phone on the hotspot (desk, 2026-12-20): detected only ~140 s after scanning started (name

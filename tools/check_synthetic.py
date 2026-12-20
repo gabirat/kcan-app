@@ -27,7 +27,7 @@ TOL_RUN_L = 0.0005
 # 0x1D0 frame (<= 100 ms earlier, <= 0.0009 L at full load). Odometer snapshots are <= 10 s old.
 TOL_SEG_L = 0.001
 TOL_ODO_KM = 1
-CHECKPOINT_S = 30          # TripConfig::checkpointS
+CHECKPOINT_S = 10          # TripConfig::checkpointS
 SEG = re.compile(r"(RECOVERED )?SEGMENT #(\d+) trip (\d+) people=0x([0-9a-f]+) tank (\d+): ([\d.]+) L, "
                  r"odo (\d+)-(\d+), (\d+) s \(([^)]+)\)")
 
