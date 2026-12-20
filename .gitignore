@@ -9,6 +9,9 @@ host_test
 host_test.exe
 *.o
 
+# synthetic logs: regenerate with python tools/gen_log.py --all
+logs/synthetic/
+
 # Python
 __pycache__/
 *.pyc

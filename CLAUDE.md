@@ -65,6 +65,8 @@ include/carcore.h     Frame struct, candump line parser, CarDecoder (state + eve
 src/main.cpp          ESP32 entry: frame source (TWAI in env:car, USB serial in env:replay) -> CarDecoder
 tools/replay.py       Streams a candump log to the ESP32 (env:replay) over USB at N× speed
 tools/host_test.cpp   Runs CarDecoder over a log on the PC (fastest feedback loop)
+tools/gen_log.py      Synthetic scenario logs (drive, multi-start, refuel, wrap) + ground-truth JSON
+tools/check_synthetic.py  Generates all scenarios, runs host_test, compares with the ground truth
 logs/                 Real K-CAN captures from the car (candump format) = test fixtures
 docs/                 Decisions, decoded IDs, hardware notes, car-session checklist
 ```
@@ -89,11 +91,19 @@ g++ -std=c++17 -O2 -Iinclude tools/host_test.cpp -o host_test
 Expected for that log: ignition sequence 00→40→41→45→55→45→41→40→00, engine run ≈ 0.2167 L,
 total 0.2177 L, odo 238109, range 591, tank 48–49 L.
 
+On the owner's PC g++ lives in WSL (`Ubuntu-24.04`). Synthetic scenarios (regression check of the decoder):
+```bash
+python3 tools/check_synthetic.py           # builds ./host_test if missing; expect 4/4 PASS
+python tools/gen_log.py --all              # only write logs/synthetic/*.log (+ .expected.json) for replay
+```
+Synthetic logs model only the decoded IDs (0AA, 130, 1D0, 330); every other ID is looped from the
+parked log. Never use them to verify new decoding.
+
 Python tools need `pip install -r tools/requirements.txt`.
 
-Status: decoder verified with the host test on the PC. The ESP32 firmware (`src/main.cpp`)
-was written but **not yet compiled** at the time of the first commit – first task is to build
-both envs and fix anything that breaks.
+Status: decoder verified with the host test on the PC and against 4 synthetic scenarios.
+`env:replay` and `env:car` build cleanly (2026-12-20; only warning: legacy TWAI driver deprecated
+in Arduino-ESP32 3.x). Replay on the real ESP32 not yet re-run.
 
 ## Roadmap (next steps, in order)
 1. Build `env:replay` and `env:car`; run replay against the log, compare with host test output.

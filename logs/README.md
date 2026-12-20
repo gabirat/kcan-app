@@ -1,5 +1,8 @@
 # K-CAN captures
 
+Real captures only. Synthetic logs go to `logs/synthetic/` (git-ignored, regenerate with
+`python tools/gen_log.py --all`).
+
 candump log format: `(seconds.micros) can0 ID#DATA`. Lines starting with `#` are logger
 status lines. Timestamps are seconds since the logger booted.
 
