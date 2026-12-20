@@ -13,6 +13,7 @@
 #include <vector>
 #include "app.h"
 #include "tripstore_file.h"
+#include "tripstore_mem.h"
 
 void hostLog(const char* fmt, ...) {
   va_list a;
@@ -20,19 +21,6 @@ void hostLog(const char* fmt, ...) {
   vprintf(fmt, a);
   va_end(a);
 }
-
-class MemTripStore : public TripStore {
- public:
-  std::vector<Record> log;
-  Record open;
-  bool hasOpen = false;
-  bool append(const Record& r) override { log.push_back(r); return true; }
-  void forEach(RecordFn fn, void* ctx) override { for (auto& r : log) fn(r, ctx); }
-  bool saveOpen(const Record& r) override { open = r; hasOpen = true; return true; }
-  bool loadOpen(Record& r) override { r = open; return hasOpen; }
-  void clearOpen() override { hasOpen = false; }
-  void wipe() override { log.clear(); hasOpen = false; }
-};
 
 struct Totals {
   uint64_t perPerson[64][kMaxPeople] = {};   // [tank][person]

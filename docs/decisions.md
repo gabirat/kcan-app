@@ -10,7 +10,7 @@ Car: BMW E87 116i, 2006 (pre-03/2007 → K-line on OBD, no CAN on OBD port).
 | 4 | Power | Constant 12 V (KL30 fuse tap) + deep sleep, wake on CAN activity |
 | 5 | Several phones present | Travelling together → cost split equally among all detected phones |
 | 6 | Fuel price | Device detects refuel (tank level jump); refueler enters amount paid on web page |
-| 7 | Settlement | Device only displays balances; settling done externally in Tricount |
+| 7 | Settlement | Device only displays balances; settling done externally in Tricount. **Each refuel payment is split among people in proportion to the fuel burnt since the previous refuel** (2026-12-20) – no litre calibration or price per litre needed |
 | 8 | Mounting | Hidden behind glovebox, near junction box (K-CAN, PT-CAN, fuse taps) |
 | 9 | No phone detected | Segment assigned to "Unknown"; can be reassigned later on the web page |
 | 10 | People change mid-trip | Trip split into segments; new segment whenever the set of detected phones changes (with debounce) |
@@ -88,8 +88,12 @@ Transceiver modes: STB=H EN=H normal; STB=H EN=L power-on/listen-only (TX disabl
 Known issue: GPIO18 → LV4 link measured broken on 2026-12-13 (STB held high by shifter pull-up) – fix before using sleep mode.
 
 ## One-time setup per person
-1. Join car Wi-Fi once, open the page (captive portal pops it up), tap "Register me", enter name.
-   (Until the web UI exists: serial command `!pair [id] [name]`.)
+1. Join car Wi-Fi once, open the page (captive portal pops it up), "Osoby i telefony" → name →
+   "Dodaj telefon" (the page shows the steps and a countdown; the form is hidden while pairing, so
+   it cannot be sent twice).
+   (Serial alternative: `!pair [id] [name]`.) iPhone (2026-12-20): connects but waits for the
+   peripheral to ask for pairing, so the ESP32 sends a Security Request 1 s after the connection;
+   "FuelSplit" is under "Other devices" in its Bluetooth settings.
 2. ESP32 opens a short BLE pairing window (120 s): it advertises as a BLE keyboard "FuelSplit"
    (HID is a device class both Android and iOS pair from system settings, no app). The phone
    pairs ("Just Works", bonding, LE Secure Connections) and hands over its IRK in key
@@ -107,7 +111,66 @@ Known issue: GPIO18 → LV4 link measured broken on 2026-12-13 (STB held high by
 ## Day-to-day
 - Recognition: passive BLE scanning only, nothing to do on the phone (Bluetooth must be on).
 - Wi-Fi joined manually only to enter a refuel amount or check balances; captive portal opens the page automatically.
-- Optional: hotspot only active while ignition on.
+- Hotspot "FuelSplit" (WPA2, random 10-char password generated at first boot in
+  `/littlefs/wifi.txt`, `!wifi` shows it, `!wifi pass NEW` changes it). In the car it runs while the
+  key is in or a trip is open, plus 10 min after (and 10 min after boot), up to 30 min while a
+  phone is connected; `env:replay` keeps it on.
+  Max 3 phones at once. While a phone is connected the ESP32 also scans for phones, so people can
+  check on the page that theirs is detected.
+- The hotspot runs on ESP-IDF directly (`apStart()` in main.cpp), not Arduino's `WiFi` class:
+  Arduino inits the driver with 32 dynamic RX + 32 dynamic TX buffers (~1.6 KB each) and a second
+  `esp_wifi_init()` fails in IDF 6.1. Ours: 4 static + 8 dynamic RX, 8 dynamic TX, BA window 6
+  (the counts Arduino's Matter library uses). Own DNS responder (a non-blocking UDP socket polled
+  from `loop()`; Arduino's DNSServer started an AsyncUDP task) and own non-blocking HTTP server
+  (3 connections; Arduino's WebServer served one at a time and waited 5 s on idle preconnects).
+- Wi-Fi and Bluetooth share one radio. While the page is loading, name requests are not started
+  (a miss blocks the radio ~5 s, the page then took up to 10 s) and BLE scans at 30 ms / 300 ms.
+  While the page is in use (a request in the last 15 s) nobody goes absent
+  (`PresenceTracker::hold`): with heavy page use, a phone lying next to the ESP32 stopped
+  answering name requests and its adverts were missed, and it went absent after 75 s. The absence clock
+  restarts when the page is closed. Cost: someone who leaves while the page is in use is marked
+  absent only after that. The page polls `/api/state` every 5 s, and not at all while hidden.
+
+## Web page and settlement (step 5, 2026-12-20)
+- Page `include/web_page.h` (one HTML file, no external resources, Polish), API `include/webapi.h`
+  (Arduino-free; `tools/web_host.cpp` serves the same API on the PC for testing), balances
+  `include/ledger.h`. Captive portal: DNS answers every name with 192.168.4.1, unknown URLs → 302.
+- **Payment split:** the amount paid at refuel k is split by the fuel burnt in tank k−1 (between
+  refuel k−1 and k), largest-remainder rounding, exact to the grosz; the payer is credited the whole
+  amount. Balance = paid − share; balances sum to 0 except "nieznani" (unknown segments) and "bez
+  podziału" (payment with no fuel burnt before it).
+- Corrections are append-only records (`trips.bin`), the last one wins: `REC_PAYMENT` (amount 0 =
+  delete), `REC_ASSIGN` (people of any finished segment; reassigning "Unknown" or fixing a wrong
+  detection), `REC_UNREFUEL` (delete / restore a refuel: false detection or a manual one added by
+  mistake – its tank's fuel counts to the previous tank, its payment is ignored), manual refuel
+  (`REC_REFUEL` with `manual=1`, only with no trip open, optionally with its payment), `REC_SHARE`
+  (payment split equally among chosen people – for a refuel with nothing burnt before it).
+- Page layout (redesign 2026-12-20, mockup `fuelsplit_redesign_timeline.html`): transfers to enter
+  in Tricount (fewest transfers, computed in the browser), boxes for what waits for a decision
+  (unsplit payment → "Podziel równo"/"Wybierz osoby", unknown trips → assign, refuel without an
+  amount), balance bars, "Wpisz tankowanie" (amount for the newest unpaid refuel, or a new manual
+  one), tank history as a timeline: each refuel with its split and the trips it pays (last 40
+  segments + older unknown ones). Edits in bottom sheets (close: swipe down, ✕, tap outside, Esc).
+  Dark theme only. Android's captive-portal window has a native pull-to-refresh that reloads the
+  page when it is scrolled to the top: opening a sheet scrolls the page 1 px down (body is 2 px
+  taller than the screen), so swiping a sheet down does not reload.
+- Removing a person retires the id (bit 7 of `idAddrType`): never reused, history keeps the name.
+- ESP32 memory: what counts is the 8-bit heap (`heap_caps_get_free_size(MALLOC_CAP_8BIT)`):
+  `ESP.getFreeHeap()` also counts ~20 KB of IRAM that only 32-bit accesses can use.
+  - The first phone tests crashed with out-of-memory aborts inside the BLE library. The core dump
+    is in flash: `esptool read_flash 0x3F0000 0x10000`, then `esp-coredump`.
+  - Allocation failures are logged (`# ALLOC FAILED`).
+  - API calls get 503 below 6 KB largest block / 10 KB free, and new connections are refused
+    below 12 KB.
+  - BLE scanning pauses below 10 KB (resumes above 16 KB). `std::bad_alloc` is caught and every
+    request is capped.
+  - The BLE controller filters duplicate adverts (`scan_duplicate`, scan restarted every 5 s): the
+    library keeps a vector per advert and ran out of memory at ~6.5 adverts/s.
+  - The page is served gzipped (`tools/embed_page.py`, a PlatformIO pre-script →
+    `include/web_page_gz.h`, git-ignored): 27.6 KB → 9.8 KB.
+  - Measured 8-bit heap with the hotspot on: 28 KB → 35 KB (own DNS, TWAI queue 256 → 64) → 42 KB
+    (small Wi-Fi buffers). With a phone using the page: ≥ 25 KB, 0 out-of-memory.
+  - `/api/state` ≈ 1.1 KB, ~10 ms.
 
 ## Why not a PWA / Web Bluetooth
 - Safari on iOS has no Web Bluetooth, and web pages can't advertise BLE anyway → detection must be done by the ESP32 scanning.
@@ -127,6 +190,8 @@ Implemented in `include/ble_presence.h` + `include/app.h` (2026-12-20):
 | Segments | Presence changes go to `TripTracker::setPresence(mask, effectiveT)` → debounce 30 s from the effective time, split back-dated via a 240 s fuel/odometer history (1 entry / s) |
 | Registry | Max 32 people, `people.bin` (64-byte records, magic + CRC32), written via tmp + rename |
 | Poll | Classic BT remote name request to each registered phone with a public identity address (`PhonePoller`): present phones every **20 s**, after a first answer **5 s**, absent ones every **30 s**; one request at a time (a miss blocks ~5.1 s of radio time, an answer takes 0.1–2 s). An answer counts as a sighting. Only while scanning (key in / trip open). The ESP32 stays non-connectable / non-discoverable on Classic BT |
+| Silent phones | A phone that has never answered after 3 requests is asked only every **300 s** (iPhones never answer name requests; found by their adverts) |
+| Page in use | Nobody goes absent while the web page is used (see "Web page and settlement") |
 | Time base | Frame time: `esp_timer` in the car, log time in replay |
 
 Measured with the Samsung A55 (2026-12-20, desk): present 12 s after scanning started; Bluetooth
@@ -177,7 +242,9 @@ default 1.25 MB slot), Wi-Fi + web server will not fit. 3 MB app, **no OTA**, 89
   ~2 adverts/s, gaps ≤ 3.4 s, one RPA for > 5 min, but only **−90…−103 dBm** (other devices in the
   room −65); unlocked = sparser, several RPAs per minute. The RSSI threshold was lowered from −90
   to −110 for it. In the car (phone in a pocket, ~1 m) it may drop below the ESP32's sensitivity –
-  test there first; iPhones still untested.
+  test there first.
+- iPhone (2026-12-20, desk): never answers Classic BT name requests, but its resolvable adverts
+  are caught (−77…−80 dBm); present/absent on the desk worked (absent from the next room).
 - **Samsung A55, 3-min trace with Bluetooth off/on (2026-12-20):** IRK-resolvable adverts come
   only in bursts (user interaction, Bluetooth switched on: 3–94 adverts, then silence; 90 s with
   none → absent). The phone's steady beacons (~3/s, −73…−84 dBm, the strongest of the phone) use

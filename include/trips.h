@@ -9,8 +9,8 @@
 //           after the last sighting - and are back-dated using a ~4 min fuel/odometer history.
 //           Changes settled within graceS of the trip start apply to the whole first segment
 //           (phones are found a few seconds after the start - no tiny "Unknown" segments).
-// Tank    = number of refuels seen so far; a segment's cost = litres x price of its tank
-//           (price is entered on the web page later, per refuel).
+// Tank    = number of refuels seen so far (0 = before the first one). The amount paid at
+//           refuel k is split among the people by fuel burned in tank k-1 (see ledger.h).
 //
 // Persistence (power loss must never lose data): closed segments and refuels are appended to
 // a log (TripStore); the open segment is checkpointed every checkpointS and recovered on boot.
@@ -56,10 +56,37 @@ struct Refuel {
   uint32_t tank;       // tank number this refuel starts (1, 2, ...)
   uint32_t odo;
   uint8_t  fromL, toL; // 0x330 byte 3 before / after
-  uint8_t  pad[2];
+  uint8_t  manual;     // 1 = added on the web page (detection missed it)
+  uint8_t  pad;
 };
 
-enum RecType : uint8_t { REC_SEGMENT = 1, REC_REFUEL = 2 };
+constexpr uint8_t kNobody = 0xFF;
+
+struct Payment {       // amount paid at refuel `tank` (entered on the web page; the last one wins)
+  uint32_t tank;
+  uint32_t amountCents;  // 0 = payment deleted
+  uint8_t  paidBy;       // person id, kNobody = not known
+  uint8_t  pad[3];
+};
+
+struct Assign {        // segment `seq` belongs to `people` (reassigning; the last one wins)
+  uint32_t seq;
+  uint32_t people;
+};
+
+struct Unrefuel {      // refuel `tank` deleted (1) or restored (0) on the web page; the last one wins.
+  uint32_t tank;       // A deleted refuel's segments count to the tank before it, its payment is ignored.
+  uint8_t  deleted;
+  uint8_t  pad[3];
+};
+
+struct Share {         // payment at refuel `tank` split equally among `people` instead of by fuel
+  uint32_t tank;       // (used when nothing was burnt before it); people 0 = back to by-fuel
+  uint32_t people;
+};
+
+enum RecType : uint8_t { REC_SEGMENT = 1, REC_REFUEL = 2, REC_PAYMENT = 3, REC_ASSIGN = 4, REC_UNREFUEL = 5,
+                         REC_SHARE = 6 };
 constexpr uint32_t kRecMagic = 0x31505254;  // "TRP1"
 
 struct Record {
@@ -69,6 +96,10 @@ struct Record {
   union {
     Segment seg;
     Refuel  ref;
+    Payment pay;
+    Assign  asg;
+    Unrefuel unref;
+    Share   shr;
     uint8_t raw[36];
   } u;
   uint32_t crc;        // crc32 of all bytes before it
@@ -91,7 +122,7 @@ inline void sealRecord(Record& r) {
 }
 inline bool recordValid(const Record& r) {
   return r.magic == kRecMagic && r.crc == crc32(&r, offsetof(Record, crc)) &&
-         (r.type == REC_SEGMENT || r.type == REC_REFUEL);
+         r.type >= REC_SEGMENT && r.type <= REC_SHARE;
 }
 inline Record makeRecord(uint8_t type) {
   Record r;
@@ -229,6 +260,27 @@ class TripTracker {
   bool tripOpen() const { return open_; }
   uint32_t presence() const { return people_; }
   uint32_t tank() const { return tank_; }
+  uint32_t trip() const { return trip_; }
+
+  // The open segment as it would be closed now (live display); false when no trip is open.
+  bool liveSegment(Segment& out) const {
+    if (!open_) return false;
+    out = snapshot(lastT_, lastFuel_, lastOdo_, 0);
+    return true;
+  }
+
+  // Refuel that the 0x330 detection missed, entered on the web page. Only with no trip open.
+  bool manualRefuel() {
+    if (open_) return false;
+    Record r = makeRecord(REC_REFUEL);
+    r.u.ref.tank = ++tank_;
+    r.u.ref.odo = lastOdo_;
+    r.u.ref.manual = 1;
+    sealRecord(r);
+    store_.append(r);
+    log_("[%7.1fs] TANK #%lu starts (entered manually)\n", lastT_ / 1e6, (unsigned long)tank_);
+    return true;
+  }
 
  private:
   TripStore& store_;

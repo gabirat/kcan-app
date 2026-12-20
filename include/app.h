@@ -48,7 +48,10 @@ class FuelApp {
   }
 
   // Stand-in for BLE in synthetic logs / replay.
-  void presenceLine(uint32_t mask, uint64_t t) { trips.setPresence(mask, t); }
+  void presenceLine(uint32_t mask, uint64_t t) { lineMask_ = mask; trips.setPresence(mask, t); }
+
+  // Who is in the car now (BLE, or the stand-in presence lines of synthetic logs).
+  uint32_t presentMask() const { return presence.mask() | lineMask_; }
 
   uint64_t now() const { return car.st.lastT; }
 
@@ -59,6 +62,7 @@ class FuelApp {
 
  private:
   LogFn log_;
+  uint32_t lineMask_ = 0;
   static void presenceChanged(uint32_t mask, uint64_t t, void* ctx) {
     static_cast<FuelApp*>(ctx)->trips.setPresence(mask, t);
   }

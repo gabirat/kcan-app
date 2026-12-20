@@ -14,6 +14,8 @@
 //   !people             registered phones            !forget ID   remove one
 //   !person ID IRK NAME register by IRK (RAM only, for replay tests)
 //   !name ADDR          ask a phone for its name (Classic BT)   !poll log|quiet  print poll results
+//   !api PATH [BODY]    call the web API over serial (GET, or POST with a form body)
+//   !wifi               hotspot state + password     !wifi pass NEW  change the password
 //   !trace [S] [all]    list all advertisers heard for S s (scan on); all = log every advert
 //   !bonds [RPA]        stored BLE bonds (raw IRKs)  !adopt ID RPA NAME  person from a stored bond
 //   !scan on|off        live BLE scanning (replay)   !dump        stored trips
@@ -21,12 +23,36 @@
 #include <Arduino.h>
 #include <BLE.h>
 #include <LittleFS.h>
+#include <Network.h>
+#include "esp_netif.h"
+#include "esp_event.h"
 #include <cstdarg>
 #include "app.h"
+#include "esp_heap_caps.h"
+#include "esp_wifi.h"
+#include "lwip/sockets.h"
 #include "esp_timer.h"
 #include "esp_gap_ble_api.h"
 #include "esp_gap_bt_api.h"
 #include "tripstore_file.h"
+#include "web_page_gz.h"
+#include "webapi.h"
+
+// Failed allocations (diagnostics): recorded by ESP-IDF's hook, printed from the loop.
+volatile uint32_t allocFails = 0, allocFailSize = 0, allocFailCaps = 0;
+char allocFailTask[16] = "";
+void onAllocFail(size_t size, uint32_t caps, const char*) {
+  allocFails++;
+  allocFailSize = size;
+  allocFailCaps = caps;
+  const char* t = pcTaskGetName(nullptr);
+  strncpy(allocFailTask, t ? t : "?", sizeof allocFailTask - 1);
+}
+
+// Usable (byte-addressable) heap. ESP.getFreeHeap() also counts IRAM that only takes 32-bit
+// data, ~20 KB that malloc() for strings, packets and buffers can never use.
+inline uint32_t heap8() { return heap_caps_get_free_size(MALLOC_CAP_8BIT); }
+inline uint32_t block8() { return heap_caps_get_largest_free_block(MALLOC_CAP_8BIT); }
 
 void devLog(const char* fmt, ...) {
   char b[200];
@@ -83,15 +109,37 @@ void onAdvert(const BLEAdvertisedDevice& dev) {      // BT task: copy and queue 
   if (xQueueSend(advQ, &a, 0) != pdTRUE) advDropped++;
 }
 
+bool webClients();
+bool webBusy();
+bool webActive();
+bool scanQuiet = false;                     // scanning with a low duty cycle (phone on the hotspot)
+
+// The scan is started here through ESP-IDF, not BLEScan::start(): the library always disables
+// the controller's duplicate filter, so every advert of every device around (hundreds per
+// second in a city) became a heap allocation in the Bluetooth task, and when the heap ran low
+// under Wi-Fi load the library aborted the device (2x, 2026-12-20). With the filter each address
+// is reported once per scan; the scan is restarted every kScanCycleMs, so a phone still gives a
+// sighting every few seconds. The library still parses the results and calls onAdvert.
+constexpr uint32_t kScanCycleMs = 5000;
+
 void scanSet(bool on) {
   if (!bleOk || on == scanning) return;
-  BLEScan scan = BLE.getScan();
   if (on) {
-    scan.clearResults();
-    scanning = (bool)scan.start(0);
+    // Wi-Fi and Bluetooth share one radio: with a phone on the hotspot scan only 10 % of the
+    // time (else 50 %), or web pages take tens of seconds to load.
+    scanQuiet = webClients();
+    esp_ble_scan_params_t p = {};
+    p.scan_type = BLE_SCAN_TYPE_PASSIVE;                // phones never notice us
+    p.own_addr_type = BLE_ADDR_TYPE_PUBLIC;
+    p.scan_filter_policy = BLE_SCAN_FILTER_ALLOW_ALL;
+    p.scan_interval = scanQuiet ? 480 : 160;            // 0.625 ms units: 300 / 100 ms
+    p.scan_window = scanQuiet ? 48 : 80;                // 30 / 50 ms
+    p.scan_duplicate = BLE_SCAN_DUPLICATE_ENABLE;
+    BLE.getScan().clearResults();
+    scanning = esp_ble_gap_set_scan_params(&p) == ESP_OK && esp_ble_gap_start_scanning(0) == ESP_OK;
     scanStartMs = millis();
   } else {
-    scan.stop();
+    esp_ble_gap_stop_scanning();
     scanning = false;
   }
 }
@@ -113,6 +161,9 @@ char enrollName[32];
 uint32_t enrollUntilMs = 0;
 BLEServer server;
 volatile bool authEvent = false, authOk = false;
+BLEConnInfo enrollConn;                     // phone connected during enrollment ...
+volatile bool enrollConnNew = false;        // ... not asked for security yet
+uint32_t enrollConnMs = 0;
 volatile uint16_t authHandle = 0;
 BTAddress authAddr, authIdAddr;
 
@@ -132,6 +183,9 @@ void enrollSetup() {
   server = BLE.createServer();
   server.onConnect([](BLEServer&, const BLEConnInfo& c) {
     devLog("# enroll: phone connected %s\n", c.getAddress().toString().c_str());
+    enrollConn = c;
+    enrollConnMs = millis();
+    enrollConnNew = true;
   });
   BLEHIDDevice hid(server);
   hid.manufacturer("kcan_app");
@@ -143,10 +197,23 @@ void enrollSetup() {
   enrollReady = true;
 }
 
-void enrollStart(int id, const char* name) {
-  if (!bleOk) { devLog("# enroll: BLE not running\n"); return; }
+// Enrollment state for the web page: waiting -> done / failed (shown for 2 min, then idle).
+enum EnrollState { EN_IDLE, EN_WAITING, EN_DONE, EN_FAILED };
+EnrollState enrollState = EN_IDLE;
+const char* enrollError = "";
+uint32_t enrollShownUntilMs = 0;
+
+void enrollResult(EnrollState st, const char* err) {
+  enrollState = st;
+  enrollError = err;
+  enrollShownUntilMs = millis() + 120000;
+}
+
+bool enrollStart(int id, const char* name) {
+  if (!bleOk) { devLog("# enroll: BLE not running\n"); return false; }
+  if (enrollId >= 0) { devLog("# enroll: already running\n"); return false; }
   if (id < 0) id = app.people.firstFree();
-  if (id < 0 || id >= kMaxPeople) { devLog("# enroll: no free slot\n"); return; }
+  if (id < 0 || id >= kMaxPeople) { devLog("# enroll: no free slot\n"); return false; }
   scanSet(false);
   if (!enrollReady) enrollSetup();
   enrollId = id;
@@ -160,6 +227,9 @@ void enrollStart(int id, const char* name) {
   enrollUntilMs = millis() + 120000;
   devLog("# enroll: person %d '%s' - pair \"FuelSplit\" in the phone's Bluetooth settings (120 s)\n",
          enrollId, enrollName);
+  enrollState = EN_WAITING;
+  enrollError = "";
+  return true;
 }
 
 void enrollStop(const char* why) {
@@ -225,7 +295,11 @@ bool findBondIrk(const uint8_t conn[6], BondIrk& out, bool print) {
 // Register person id from a stored bond; conn = an RPA the phone used (MSB-first) or nullptr.
 bool enrollFromBond(int id, const char* name, const uint8_t conn[6]) {
   BondIrk b;
-  if (!findBondIrk(conn, b, false)) { devLog("# enroll: no bond with an IRK found\n"); return false; }
+  if (!findBondIrk(conn, b, false)) {
+    devLog("# enroll: no bond with an IRK found\n");
+    enrollResult(EN_FAILED, "telefon nie przekazał klucza - usuń FuelSplit z Bluetooth i spróbuj ponownie");
+    return false;
+  }
   app.people.add(id, b.irk, name, b.idAddr, b.idType);
   bool saved = peopleFile.save(app.people);
   char hex[33];
@@ -238,14 +312,19 @@ bool enrollFromBond(int id, const char* name, const uint8_t conn[6]) {
 
 void enrollFinish() {
   authEvent = false;
-  if (!authOk) { devLog("# enroll: pairing failed - try again\n"); return; }
+  if (!authOk) { devLog("# enroll: pairing failed - try again\n"); enrollError = "parowanie nieudane - spróbuj ponownie"; return; }
   if (enrollId < 0) { devLog("# enroll: pairing outside enrollment ignored\n"); return; }
   uint8_t conn[6];
   addrMsb(authAddr, conn);
   devLog("# enroll: paired with %s\n", authAddr.toString().c_str());
   bool ok = enrollFromBond(enrollId, enrollName, conn);
   server.disconnect(authHandle);
-  if (ok) enrollStop("done");
+  if (ok) {
+    enrollResult(EN_DONE, "");
+    enrollStop("done");
+  } else {
+    enrollStop("failed");
+  }
 }
 
 // ---------------- Classic BT: ask a phone for its name (it answers while Bluetooth is on) ----------------
@@ -282,9 +361,7 @@ void bleBegin() {
   if (!st) { devLog("# ERROR: BLE init failed\n"); return; }
   BLEScan scan = BLE.getScan();
   scan.setActiveScan(false);                // passive: phones never notice us
-  scan.setInterval(100);
-  scan.setWindow(90);
-  scan.setFilterDuplicates(false);          // every advert counts as a sighting
+  scan.setFilterDuplicates(false);          // the controller filters (scanSet), the library passes all on
   scan.onResult(onAdvert);
   esp_bt_gap_register_callback(gapBtCb);
   esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);   // classic: invisible
@@ -323,6 +400,10 @@ void traceReport() {
   devLog("# trace end: %d advertisers\n", heardN);
 }
 
+uint32_t lowHeapPauses = 0;
+bool detecting = false;                     // looking for phones (scan + name requests) ...
+uint32_t detectingSinceMs = 0;              // ... since
+
 void blePoll() {
   if (!bleOk) return;
   Adv a;
@@ -333,6 +414,15 @@ void blePoll() {
   }
   if (tracing && (int32_t)(millis() - traceUntilMs) > 0) traceReport();
   if (authEvent) enrollFinish();
+  // Android pairs on its own when it connects to a keyboard; iOS only connects and waits for the
+  // peripheral to ask (Security Request) - ask 1 s after the connection if nothing happened.
+  if (enrollConnNew && millis() - enrollConnMs > 1000) {
+    enrollConnNew = false;
+    if (enrollId >= 0 && !enrollConn.isEncrypted()) {
+      BTStatus st = BLE.getSecurity().startSecurity(enrollConn);
+      devLog("# enroll: asked the phone to pair (%s)\n", st ? "ok" : "failed");
+    }
+  }
   bool timedOut = nameBusy && millis() - nameStartMs > 12000;   // callback lost: count as a miss
   if (nameEvt || timedOut) {
     bool ok = nameEvt && nameStat == ESP_BT_STATUS_SUCCESS;
@@ -350,23 +440,46 @@ void blePoll() {
            (unsigned long)(millis() - nameStartMs), nameStat == ESP_BT_STATUS_SUCCESS ? nameStr : "");
   }
   if (enrollId >= 0) {
-    if ((int32_t)(millis() - enrollUntilMs) > 0) enrollStop("timeout");
+    if ((int32_t)(millis() - enrollUntilMs) > 0) {
+      enrollResult(EN_FAILED, "czas minął - spróbuj jeszcze raz");
+      enrollStop("timeout");
+    }
     return;                                 // no scanning while enrolling
   }
 #ifdef REPLAY
   bool want = liveScan;
 #else
-  bool want = liveScan && app.scanWanted();
+  // also while someone has the web page open: they can see their phone being detected
+  bool want = liveScan && (app.scanWanted() || webClients());
 #endif
-  if (scanning && millis() - scanStartMs > 60000) scanSet(false);   // restart: keeps result list short
+  // The BLE library aborts the whole device if it cannot allocate an advert: pause scanning
+  // while the heap is low (a phone on the hotspot takes ~10 KB, more in bursts).
+  static bool lowHeap = false;
+  uint32_t freeHeap = heap8();
+  if (!lowHeap && freeHeap < 10240) { lowHeap = true; lowHeapPauses++; devLog("# low heap (%lu): BLE scan paused\n", (unsigned long)freeHeap); }
+  else if (lowHeap && freeHeap > 16384) { lowHeap = false; devLog("# heap ok (%lu): BLE scan resumed\n", (unsigned long)freeHeap); }
+  if (lowHeap) want = false;
+  if (want && !detecting) detectingSinceMs = millis();
+  detecting = want;
+  if (scanning && millis() - scanStartMs > kScanCycleMs) scanSet(false);   // new cycle: duplicates reported again
+  static uint32_t lastClear = 0;
+  if (scanning && millis() - lastClear > 2000) {    // the library keeps every advertiser: free them
+    lastClear = millis();
+    BLE.getScan().clearResults();
+  }
+  if (scanning && scanQuiet != webClients()) scanSet(false);   // restart with the other duty cycle
   scanSet(want);
-  if (want && !nameBusy) {                  // ask the next due phone for its name (Classic BT)
+  if (want && !nameBusy && !webBusy()) {    // ask the next due phone for its name (Classic BT)
     int i = app.pollNext(clockNow());
     if (i >= 0 && nameRequest(app.people.slot[i].idAddr)) { pollPerson = i; pollAsked[i]++; }
   }
   static uint32_t lastUpd = 0;
   if (liveScan && millis() - lastUpd > 1000) {   // time out absent phones even without frames
     lastUpd = millis();
+    // While the page is in use, Wi-Fi takes the shared radio: name requests to a phone lying next
+    // to the ESP32 time out and adverts are missed, and people went absent (2026-12-20). Nobody
+    // goes absent then; the absence clock restarts when the page is closed.
+    if (lowHeap || webActive()) app.presence.hold(clockNow());
     app.presence.update(clockNow());
   }
 }
@@ -385,6 +498,351 @@ void listPeople() {
   devLog("# %d registered, present 0x%lx, adverts %lu (queue full %lu), scanning %d\n",
          app.people.count(), (unsigned long)app.presence.mask(), (unsigned long)advSeen,
          (unsigned long)advDropped, scanning);
+}
+
+// ---------------- Wi-Fi hotspot + web page (captive portal) ----------------
+// Open "FuelSplit" (WPA2, password in /littlefs/wifi.txt, generated at first boot, "!wifi" shows
+// it); every DNS name points at the ESP32, so phones pop the page up as a captive portal.
+// In the car the hotspot runs while the key is in or a trip is open, and 10 min after.
+class EspHooks : public WebHooks {
+ public:
+  bool startEnroll(int id, const char* name) override { return enrollStart(id, name); }
+  std::string enrollStatus() override {
+    if ((enrollState == EN_DONE || enrollState == EN_FAILED) && (int32_t)(millis() - enrollShownUntilMs) > 0)
+      enrollState = EN_IDLE;
+    static const char* names[] = {"idle", "waiting", "done", "failed"};
+    Json j;
+    j.open('{').key("state").str(names[enrollState]).key("name").str(enrollName);
+    j.key("left").num(enrollState == EN_WAITING ? ((int32_t)(enrollUntilMs - millis()) + 999) / 1000 : 0);
+    j.key("error").str(enrollError).close('}');
+    return j.s;
+  }
+  bool savePeople() override { return peopleFile.save(app.people); }
+  // A state response needs ~2 KB for the ledger + ~2-4 KB of JSON.
+  bool scanning() override { return detecting; }
+  uint32_t scanningForS() override { return detecting ? (millis() - detectingSinceMs) / 1000 : 0; }
+  bool memoryOk() override { return block8() > 6144 && heap8() > 10240; }
+} hooks;
+
+WebApi api(app, store, hooks);
+// Captive-portal DNS: every name -> 192.168.4.1. A plain non-blocking socket polled from the
+// loop, no allocations (Arduino's DNSServer runs on AsyncUDP: its own task + packet queues, ~6 KB
+// of the scarce heap, and one of the allocations that failed with a phone connected).
+int dnsSock = -1;
+
+void dnsStart() {
+  dnsSock = socket(AF_INET, SOCK_DGRAM, 0);
+  if (dnsSock < 0) return;
+  sockaddr_in a = {};
+  a.sin_family = AF_INET;
+  a.sin_port = htons(53);
+  a.sin_addr.s_addr = htonl(INADDR_ANY);
+  if (bind(dnsSock, (sockaddr*)&a, sizeof a) < 0) { close(dnsSock); dnsSock = -1; return; }
+  fcntl(dnsSock, F_SETFL, O_NONBLOCK);
+}
+
+void dnsStop() {
+  if (dnsSock >= 0) close(dnsSock);
+  dnsSock = -1;
+}
+
+void dnsPoll() {
+  static uint8_t b[512];
+  for (int n = 0; n < 4 && dnsSock >= 0; n++) {      // a few queries per loop
+    sockaddr_in from;
+    socklen_t fl = sizeof from;
+    int len = recvfrom(dnsSock, b, sizeof b - 16, 0, (sockaddr*)&from, &fl);
+    if (len < 12) return;
+    if ((b[2] & 0x80) || b[4] != 0 || b[5] != 1) continue;         // only queries with one question
+    int q = 12;                                                      // skip the name
+    while (q < len && b[q]) q += b[q] + 1;
+    if (q + 5 > len) continue;
+    uint16_t qtype = b[q + 1] << 8 | b[q + 2];
+    int end = q + 5;                                                 // after QTYPE + QCLASS
+    b[2] = 0x84 | (b[2] & 0x01);                                     // response, authoritative, RD copied
+    b[3] = 0x80;                                                     // RA, no error
+    b[6] = 0; b[7] = qtype == 1 ? 1 : 0;                             // answer only A queries
+    b[8] = b[9] = b[10] = b[11] = 0;
+    if (qtype == 1) {
+      const uint8_t ans[] = {0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 168, 4, 1};
+      memcpy(b + end, ans, sizeof ans);
+      end += sizeof ans;
+    }
+    sendto(dnsSock, b, end, 0, (sockaddr*)&from, fl);
+  }
+}
+bool apOn = false;
+uint32_t apWantedMs = 0, webRequests = 0, webMaxMs = 0, webOom = 0, webRefused = 0;
+char wifiPass[64] = "";
+const char* kWifiFile = "/littlefs/wifi.txt";
+const char* kSsid = "FuelSplit";
+
+bool wifiSavePass(const char* pass) {
+  FILE* f = fopen(kWifiFile, "w");
+  if (!f) return false;
+  bool ok = fputs(pass, f) >= 0;
+  return (fclose(f) == 0) && ok;
+}
+
+void wifiLoadPass() {
+  FILE* f = fopen(kWifiFile, "r");
+  if (f) {
+    if (!fgets(wifiPass, sizeof wifiPass, f)) wifiPass[0] = 0;
+    fclose(f);
+    wifiPass[strcspn(wifiPass, "\r\n")] = 0;
+  }
+  if (strlen(wifiPass) < 8) {                        // first boot: random, easy to type
+    static const char abc[] = "abcdefghjkmnpqrstuvwxyz23456789";
+    for (int i = 0; i < 10; i++) wifiPass[i] = abc[esp_random() % (sizeof abc - 1)];
+    wifiPass[10] = 0;
+    wifiSavePass(wifiPass);
+  }
+}
+
+// Tiny HTTP server: up to 3 connections served side by side, never blocking on one of them.
+// (Arduino's WebServer serves one connection at a time and waits up to 5 s for an idle one;
+// phones open several in advance - Chrome preconnects, captive-portal checks - so requests
+// queued up for tens of seconds and their buffers used up the heap.)
+NetworkServer http(80);
+struct HttpConn {
+  NetworkClient c;
+  std::string req;
+  uint32_t t0 = 0;
+  bool used = false;
+};
+constexpr int kConns = 3;
+HttpConn conns[kConns];
+constexpr size_t kMaxRequest = 2048;
+
+static const char* httpReason(int status) {
+  switch (status) {
+    case 200: return "OK";
+    case 302: return "Found";
+    case 400: return "Bad Request";
+    case 404: return "Not Found";
+    case 409: return "Conflict";
+    case 503: return "Service Unavailable";
+    default:  return "Error";
+  }
+}
+
+static void httpSend(NetworkClient& c, int status, const char* type, const char* body, size_t len,
+                     const char* extra = "") {
+  char h[256];
+  int n = snprintf(h, sizeof h,
+                   "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %u\r\nCache-Control: no-store\r\n"
+                   "Connection: close\r\n%s\r\n", status, httpReason(status), type, (unsigned)len, extra);
+  c.write((const uint8_t*)h, n);
+  for (size_t off = 0; off < len;) {
+    size_t w = c.write((const uint8_t*)body + off, std::min<size_t>(len - off, 1436));
+    if (!w) break;
+    off += w;
+  }
+}
+
+static size_t httpContentLength(const std::string& q, size_t headerEnd) {
+  for (size_t i = q.find("\r\n"); i != std::string::npos && i < headerEnd; i = q.find("\r\n", i + 2)) {
+    if (!strncasecmp(q.c_str() + i + 2, "Content-Length:", 15)) return strtoul(q.c_str() + i + 17, nullptr, 10);
+  }
+  return 0;
+}
+
+// The API never takes the device down: an exception (out of memory) becomes a 503.
+WebResp apiCall(const char* method, const char* path, const char* body) {
+  const char* what = "?";
+  try {
+    return api.handle(method, path, body);
+  } catch (const std::exception& e) {
+    what = e.what();
+  } catch (...) {
+  }
+  webOom++;
+  devLog("# api %s %s: exception %s (heap %lu, largest block %lu)\n", method, path, what,
+         (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap());
+  WebResp r;
+  r.status = 503;
+  r.body = "{\"ok\":false,\"error\":\"brak pamięci - spróbuj za chwilę\"}";
+  return r;
+}
+
+static void httpHandle(HttpConn& k, size_t headerEnd) {
+  uint32_t t0 = millis();
+  char method[8] = {0}, path[96] = {0};
+  sscanf(k.req.c_str(), "%7s %95s", method, path);
+  if (char* q = strchr(path, '?')) *q = 0;
+  if (!strcmp(path, "/") && !strcmp(method, "GET")) {
+    httpSend(k.c, 200, "text/html; charset=utf-8", (const char*)kWebPageGz, kWebPageGzLen,
+             "Content-Encoding: gzip\r\n");
+  } else if (!strncmp(path, "/api/", 5)) {
+    WebResp r = apiCall(method, path, k.req.c_str() + headerEnd + 4);
+    httpSend(k.c, r.status, r.type, r.body.data(), r.body.size());
+    webRequests++;
+  } else {                                             // captive portal: everything else -> the page
+    httpSend(k.c, 302, "text/plain", "", 0, "Location: http://192.168.4.1/\r\n");
+  }
+  uint32_t dt = millis() - t0;
+  if (dt > webMaxMs) webMaxMs = dt;
+}
+
+uint32_t lastHttpMs = 0;
+bool webBusy() {                                     // page being loaded: keep the radio for Wi-Fi
+  if (millis() - lastHttpMs < 2000) return true;
+  for (HttpConn& k : conns)
+    if (k.used) return true;
+  return false;
+}
+
+bool webActive() { return webBusy() || millis() - lastHttpMs < 15000; }   // page open (polls every 5 s)
+
+static void httpClose(HttpConn& k) {
+  lastHttpMs = millis();
+  k.c.stop();
+  std::string().swap(k.req);                         // give the memory back
+  k.used = false;
+}
+
+void httpPoll() {
+  NetworkClient nc = http.accept();
+  if (nc && heap8() < 12288) {                       // no memory for another connection
+    nc.stop();
+    webRefused++;
+  } else if (nc) {
+    int slot = -1;
+    for (int i = 0; i < kConns; i++)
+      if (!conns[i].used) { slot = i; break; }
+    if (slot < 0) {                                  // all busy: drop the oldest (an idle preconnect)
+      slot = 0;
+      for (int i = 1; i < kConns; i++)
+        if ((int32_t)(conns[i].t0 - conns[slot].t0) < 0) slot = i;
+      httpClose(conns[slot]);
+    }
+    HttpConn& k = conns[slot];
+    k.c = nc;
+    k.c.setNoDelay(true);
+    k.req.reserve(512);
+    k.t0 = millis();
+    k.used = true;
+  }
+  for (HttpConn& k : conns) {
+    if (!k.used) continue;
+    int n = k.c.available();
+    while (n > 0 && k.req.size() < kMaxRequest) {
+      char b[256];
+      int r = k.c.read((uint8_t*)b, std::min(n, (int)sizeof b));
+      if (r <= 0) break;
+      k.req.append(b, r);
+      n -= r;
+    }
+    size_t he = k.req.find("\r\n\r\n");
+    if (he != std::string::npos && k.req.size() >= he + 4 + httpContentLength(k.req, he)) {
+      httpHandle(k, he);
+      httpClose(k);
+    } else if (k.req.size() >= kMaxRequest || millis() - k.t0 > 4000 || (!n && !k.c.connected())) {
+      httpClose(k);                                   // too big, too slow or gone
+    }
+  }
+}
+
+// The hotspot straight on ESP-IDF, not Arduino's WiFi class: Arduino inits the driver with 32
+// dynamic RX + 32 dynamic TX buffers (~1.6 KB each) and gives no way to change that (a second
+// esp_wifi_init() fails in IDF 6.1). A page load took the 8-bit heap from ~27 KB to ~8 KB, the API
+// ran out of memory and BLE scanning paused (2026-12-20). One page + a 1 KB JSON every 4 s needs far
+// less: same counts as Arduino's Matter library (IDF: rx_ba_win <= dynamic_rx and <= 2 * static_rx).
+static esp_netif_t* apNetif = nullptr;
+static uint32_t apFailMs = 0;
+
+static bool apFail(const char* what, esp_err_t err) {
+  devLog("# ERROR: Wi-Fi hotspot failed (%s: %s)\n", what, esp_err_to_name(err));
+  esp_wifi_stop();
+  esp_wifi_deinit();
+  if (apNetif) { esp_netif_destroy_default_wifi(apNetif); apNetif = nullptr; }
+  apFailMs = millis();
+  return false;
+}
+
+bool apStart() {
+  if (apFailMs && millis() - apFailMs < 30000) return false;   // no tight retry loop
+  static bool netInit = false;
+  if (!netInit) {
+    esp_netif_init();
+    esp_err_t e = esp_event_loop_create_default();
+    if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) return apFail("event loop", e);
+    netInit = true;
+  }
+  wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+  cfg.static_rx_buf_num = 4;
+  cfg.dynamic_rx_buf_num = 8;
+  cfg.tx_buf_type = 1;                               // dynamic TX
+  cfg.static_tx_buf_num = 0;
+  cfg.dynamic_tx_buf_num = 8;
+  if (cfg.cache_tx_buf_num < 4) cfg.cache_tx_buf_num = 4;
+  cfg.rx_ba_win = 6;
+  cfg.nvs_enable = 0;                                // nothing Wi-Fi related in NVS
+  esp_err_t err = esp_wifi_init(&cfg);
+  if (err != ESP_OK) return apFail("init", err);
+  apNetif = esp_netif_create_default_wifi_ap();      // 192.168.4.1 with a DHCP server
+  esp_wifi_set_storage(WIFI_STORAGE_RAM);
+  if ((err = esp_wifi_set_mode(WIFI_MODE_AP)) != ESP_OK) return apFail("mode", err);
+  wifi_config_t wc = {};
+  strncpy((char*)wc.ap.ssid, kSsid, sizeof wc.ap.ssid);
+  wc.ap.ssid_len = strlen(kSsid);
+  strncpy((char*)wc.ap.password, wifiPass, sizeof wc.ap.password - 1);
+  wc.ap.channel = 1;
+  wc.ap.authmode = WIFI_AUTH_WPA2_PSK;
+  wc.ap.max_connection = 3;                          // max 3 phones at once: each costs heap
+  if ((err = esp_wifi_set_config(WIFI_IF_AP, &wc)) != ESP_OK) return apFail("config", err);
+  if ((err = esp_wifi_start()) != ESP_OK) return apFail("start", err);
+  apFailMs = 0;
+  dnsStart();
+  http.begin();
+  http.setNoDelay(true);
+  apOn = true;
+  devLog("# Wi-Fi hotspot on: %s, page http://192.168.4.1/\n", kSsid);
+  return true;
+}
+
+void apStop() {
+  for (HttpConn& k : conns)
+    if (k.used) httpClose(k);
+  http.end();
+  dnsStop();
+  esp_wifi_stop();
+  esp_wifi_deinit();
+  if (apNetif) { esp_netif_destroy_default_wifi(apNetif); apNetif = nullptr; }
+  apOn = false;
+  devLog("# Wi-Fi hotspot off (uptime %lu min)\n", (unsigned long)(millis() / 60000));
+}
+
+static int apStations() {
+  wifi_sta_list_t l;
+  return apOn && esp_wifi_ap_get_sta_list(&l) == ESP_OK ? l.num : 0;
+}
+
+bool webClients() {                                 // a phone is connected to the hotspot
+  static uint32_t lastMs = 0;
+  static bool any = false;
+  if (millis() - lastMs > 2000) {
+    lastMs = millis();
+    any = apStations() > 0;
+  }
+  return any;
+}
+
+void wifiPoll() {
+#ifdef REPLAY
+  bool want = true;
+#else
+  // 10 min after the key is out / after boot; up to 30 min while a phone is connected
+  uint32_t idle = millis() - apWantedMs;
+  if (app.scanWanted()) apWantedMs = millis(), idle = 0;
+  bool want = idle < 10 * 60000UL || (webClients() && idle < 30 * 60000UL);
+#endif
+  if (want && !apOn) apStart();
+  else if (!want && apOn) apStop();
+  if (apOn) {
+    dnsPoll();
+    httpPoll();
+  }
 }
 
 // ---------------- stored trips ----------------
@@ -479,6 +937,32 @@ void handleCommand(char* s) {
     BondIrk b;
     bool haveRpa = parseHex(s + 6 + strspn(s + 6, " "), rpa, 6);
     if (findBondIrk(haveRpa ? rpa : nullptr, b, true) && haveRpa) devLog("# -> %s\n", b.how);
+  } else if (!strcmp(s, "!wifi")) {
+    devLog("# Wi-Fi %s: %s, password %s, %d phones connected, %lu requests, slowest %lu ms, heap %lu free "
+           "(min %lu, largest block %lu; 8-bit %u, largest %u), out-of-memory %lu, refused %lu, BLE pauses %lu\n", apOn ? "on" : "off", kSsid, wifiPass, apStations(),
+           (unsigned long)webRequests, (unsigned long)webMaxMs, (unsigned long)ESP.getFreeHeap(),
+           (unsigned long)ESP.getMinFreeHeap(), (unsigned long)ESP.getMaxAllocHeap(),
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+           (unsigned long)webOom,
+           (unsigned long)webRefused, (unsigned long)lowHeapPauses);
+  } else if (!strncmp(s, "!api ", 5)) {               // "!api /api/state [body]": test without Wi-Fi
+    char path[64] = {0};
+    const char* body = "";
+    sscanf(s + 5, "%63s", path);
+    const char* sp = strchr(s + 5, ' ');
+    if (sp) body = sp + 1;
+    uint32_t t0 = millis(), h0 = ESP.getFreeHeap();
+    WebResp r = apiCall(*body ? "POST" : "GET", path, body);
+    devLog("# api %s -> %d, %u bytes in %lu ms, heap %lu -> %lu (min ever %lu)\n", path, r.status,
+           (unsigned)r.body.size(), (unsigned long)(millis() - t0), (unsigned long)h0,
+           (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMinFreeHeap());
+    if (r.body.size() < 400) devLog("# %s\n", r.body.c_str());
+  } else if (!strncmp(s, "!wifi pass ", 11)) {
+    const char* np = s + 11;
+    if (strlen(np) < 8 || strlen(np) > 63) { devLog("# password: 8-63 characters\n"); return; }
+    snprintf(wifiPass, sizeof wifiPass, "%s", np);
+    devLog("# Wi-Fi password %s\n", wifiSavePass(wifiPass) ? "saved" : "NOT SAVED");
+    if (apOn) { apStop(); apStart(); }
   } else if (!strcmp(s, "!poll log") || !strcmp(s, "!poll quiet")) {
     pollLog = s[6] == 'l';
   } else if (!strncmp(s, "!name ", 6)) {
@@ -587,7 +1071,7 @@ bool canBegin() {
   digitalWrite(PIN_EN, HIGH);
   delay(10);
   twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(PIN_TX, PIN_RX, TWAI_MODE_LISTEN_ONLY);
-  g.rx_queue_len = 256;
+  g.rx_queue_len = 64;                     // drained every loop (~1 ms); 256 cost ~5 KB of scarce heap
   twai_timing_config_t t = TWAI_TIMING_CONFIG_100KBITS();
   twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
   return twai_driver_install(&g, &t, &f) == ESP_OK && twai_start() == ESP_OK;
@@ -619,11 +1103,21 @@ void setup() {
 #else
   Serial.println("# fuel splitter - CAR mode (K-CAN, listen-only)");
 #endif
+  {
+    static const char* why[] = {"unknown", "power on", "external", "software", "PANIC (crash - core dump in flash)",
+                                "interrupt watchdog", "task watchdog", "watchdog", "deep sleep", "brownout", "SDIO"};
+    int r = (int)esp_reset_reason();
+    devLog("# reset reason: %s\n", r >= 0 && r <= 10 ? why[r] : "?");
+    heap_caps_register_failed_alloc_callback(onAllocFail);
+  }
   if (!LittleFS.begin(true)) Serial.println("# ERROR: LittleFS mount failed - trips not stored");
   peopleFile.load(app.people);
   app.begin();                          // recovers a segment checkpointed before a power loss
   bleBegin();
   devLog("# %d phone(s) registered\n", app.people.count());
+  wifiLoadPass();
+  devLog("# Wi-Fi: %s, password %s\n", kSsid, wifiPass);
+  apWantedMs = millis();
 #ifndef REPLAY
   if (!canBegin()) Serial.println("# ERROR: K-CAN (TWAI) failed to start");
 #endif
@@ -637,5 +1131,13 @@ void loop() {
 #endif
   while (budget-- && serialPoll()) {}
   blePoll();
+  wifiPoll();
+  static uint32_t allocFailsShown = 0;
+  if (allocFails != allocFailsShown) {
+    allocFailsShown = allocFails;
+    devLog("# ALLOC FAILED: %lu bytes (caps 0x%lx) in task %s - %lu so far; 8-bit heap %u free, largest %u\n",
+           (unsigned long)allocFailSize, (unsigned long)allocFailCaps, allocFailTask, (unsigned long)allocFails,
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+  }
   delay(1);
 }

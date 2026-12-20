@@ -69,9 +69,16 @@ include/trips.h       TripTracker: trips, segments per set of people, tanks; rec
 include/tripstore_file.h  TripStore on stdio files (ESP32: LittleFS at /littlefs; PC: any dir)
 include/ble_presence.h    AES-128 / RPA resolution, PeopleRegistry (+ people.bin), PresenceTracker, PhonePoller. Arduino-free.
 include/app.h         FuelApp: decoder + trips + people + presence wired together (ESP32 and host_test)
+include/ledger.h      Balances: payment split by fuel since the previous refuel, corrections. Arduino-free.
+include/webapi.h      Web API (JSON) over FuelApp + store; include/web_page.h = the page. Arduino-free.
+include/tripstore_mem.h   In-memory TripStore (PC tools and tests)
 src/main.cpp          ESP32 entry: TWAI (env:car) / USB serial (env:replay) frames, BLE scan,
-                      phone enrollment (!pair), serial commands -> FuelApp
+                      phone enrollment (!pair), hotspot (ESP-IDF, small buffers) + own DNS/HTTP
+                      server, serial commands -> FuelApp
 tests/ble_test.cpp    Unit tests for ble_presence.h (FIPS-197 + Bluetooth ah vectors, tracker timing)
+tests/ledger_test.cpp Unit tests for ledger.h (split, rounding, corrections, deleted refuels)
+tools/embed_page.py   PlatformIO pre-script: gzips web_page.h -> include/web_page_gz.h (git-ignored)
+tools/web_host.cpp    The web page + API on the PC (WSL), fed from a log: fastest way to work on the UI
 tools/replay.py       Streams a candump log to the ESP32 (env:replay) over USB at N× speed
 tools/host_test.cpp   Runs CarDecoder over a log on the PC (fastest feedback loop)
 tools/gen_log.py      Synthetic scenario logs (drive, multi-start, refuel, wrap) + ground-truth JSON
@@ -122,6 +129,11 @@ replay.py forwards both (persons as `!person`), `--wipe` / `--dump` manage the E
 Rules in gen_log.py (DEBOUNCE_S, GRACE_S, SIGHTINGS_TO_ARRIVE, ARRIVE_WINDOW_S, ABSENT_AFTER_S,
 MIN_RSSI) must match `TripConfig` (trips.h) and `PresenceConfig` (ble_presence.h).
 BLE unit tests: `g++ -std=c++17 -O2 -Iinclude tests/ble_test.cpp -o /tmp/ble_test && cd /tmp && /tmp/ble_test`.
+Ledger tests: `g++ -std=c++17 -O2 -Iinclude tests/ledger_test.cpp -o /tmp/lt && /tmp/lt`.
+Web UI on the PC: `g++ -std=c++17 -O2 -Iinclude tools/web_host.cpp -o /tmp/web_host &&
+/tmp/web_host logs/synthetic/refuel.log --store /tmp/wstore` → http://localhost:8080 (fake people
+Ala…Ewa, registration completes after 5 s). On the ESP32: Wi-Fi "FuelSplit", password via `!wifi`,
+http://192.168.4.1; `!api /api/state` calls the API over serial.
 
 Status: decoder + trip tracker verified with the host test on the PC against the real log,
 4 synthetic scenarios and a simulated power loss (2026-12-20), and on the ESP32 via replay
@@ -144,9 +156,13 @@ in Arduino-ESP32 3.x). Replay on the real ESP32 not yet re-run.
 4. ~~BLE presence~~ – done in core + firmware (2026-12-20): enrollment via `!pair` (BLE HID
    keyboard, IRK + identity address kept, bond deleted), passive scan with RPA resolution, plus
    Classic BT name-request polling of each phone (Samsung A55 sends resolvable adverts only in
-   bursts). 2 sightings / 75 s. Verified on the desk with a Samsung A55; open: iPhone, in the car.
-5. Web UI on the ESP32 hotspot (captive portal): register person, enter refuel amount paid,
-   balances per person, reassign "Unknown" segments.
+   bursts). 2 sightings / 75 s. Verified on the desk with a Samsung A55 and an iPhone (adverts
+   only; it never answers name requests); open: in the car.
+5. ~~Web UI on the ESP32 hotspot (captive portal)~~ – done (2026-12-20): balances, refuel payments
+   (split by fuel since the previous refuel), manual / deleted refuels, reassigning segments,
+   registering / removing people, redesign (timeline, bottom sheets with swipe-to-close).
+   Tested with an Android phone and an iPhone on the desk. Memory fixed: 8-bit heap ≥ 25 KB with
+   a phone using the page; nobody goes absent while the page is in use. Open: in the car.
 6. Power: deep sleep with wake on CAN activity (TJA1055 INH/sleep) – after the GPIO18 fix.
 
 ## Decisions (short)

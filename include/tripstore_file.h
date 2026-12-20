@@ -29,6 +29,10 @@ class FileTripStore : public TripStore {
     if (!ok_) return;
     FILE* f = fopen(log_, "rb");
     if (!f) return;
+    struct Closer {                    // closes the file even if fn throws (out of memory)
+      FILE* f;
+      ~Closer() { fclose(f); }
+    } closer{f};
     Record r;
     long pos = 0;
     while (fseek(f, pos, SEEK_SET) == 0 && fread(&r, sizeof r, 1, f) == 1) {
@@ -39,7 +43,6 @@ class FileTripStore : public TripStore {
         pos += 1;                      // torn / corrupt record: resync byte by byte
       }
     }
-    fclose(f);
   }
 
   bool saveOpen(const Record& r) override {

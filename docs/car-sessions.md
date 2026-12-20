@@ -42,6 +42,32 @@ The car is parked outdoors (no garage). Sessions must be short, planned, and bat
 - A refuel with the logger running (0x330 byte 3 jump) and the receipt litres (counter
   calibration needs two refuels: litres pumped vs. counter delta since the previous fill).
 
+## Still to test – presence (firmware `env:car`, flash before leaving)
+Run `pio device monitor`; `!poll log` prints every name request, `!people` the state.
+- [ ] Samsung A55 in a trouser pocket / bag, ESP32 at the radio (later: behind the glovebox):
+      do name requests still get answers, arrival within ~30 s of key in?
+- [ ] `!trace 120` in the car: advert RSSI of the A55 at ~1 m (on the desk −90…−103 dBm at 10 cm).
+- [ ] Leaving: phone taken out of the car (key still in) → absent ~75 s after the last answer.
+- [ ] Two phones in the car at once (second person enrolled with `!pair`).
+- [x] An iPhone (desk, 2026-12-20): enrolled from the page (Security Request), detected by its
+      adverts, never answers name requests. Open: detection in the car (pocket, ~1 m).
+- [ ] A friend's phone nearby outside the car (parked, key in): does it count as present? Range
+      of name requests through the car body.
+- [ ] Wi-Fi hotspot + BLE scan + name requests at the same time (coexistence): page open on a
+      phone while driving, presence still detected? `!wifi` shows heap (min) and out-of-memory.
+      Desk (2026-12-20): with heavy page use the phone stopped answering, so presence is now held
+      while the page is in use. In the car: does someone who arrives while the page is open get
+      detected? Occasional page loads still hang for several seconds.
+- [ ] Power draw with the car off (scanning, polling and the hotspot must stop 10 min after the key
+      is out and no trip is open; with a phone on the hotspot scanning goes on).
+- [ ] Web page in the car: captive portal pops up (Android + iPhone), a real refuel detected and
+      shown, payment entered, balances.
+- [ ] Phone on the hotspot (desk, 2026-12-20): detected only ~140 s after scanning started (name
+      requests unanswered at first), some page requests took up to 2.9 s (radio shared with name
+      requests?). Check in the car with the key in: arrival time, page speed.
+- [ ] Captive-portal window (Android): swiping a sheet down must not reload the page (fixed by
+      a 1 px scroll, not verified on a phone yet).
+
 ## Troubleshooting history (for reference)
 - Bench self-test passed but car showed 0 frames with the transceiver in listen-only mode
   (EN=L). Normal mode (EN=H) + TWAI listen-only works.
