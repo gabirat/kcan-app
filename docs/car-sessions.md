@@ -47,6 +47,10 @@ Run `pio device monitor`; `!poll log` prints every name request, `!people` the s
 - [ ] Samsung A55 in a trouser pocket / bag, ESP32 at the radio (later: behind the glovebox):
       do name requests still get answers, arrival within ~30 s of key in?
 - [ ] `!trace 120` in the car: advert RSSI of the A55 at ~1 m (on the desk −90…−103 dBm at 10 cm).
+      Those desk values were taken **without an antenna** (ESP-32U has only an IPEX socket). Connect
+      the supplied antenna (IPEX → SMA pigtail + 2.4 GHz rod) first: RSSI will rise by roughly
+      20–40 dB, so re-measure inside vs. just outside the car and raise `minRssi` (now −110) to
+      keep phones outside the car from counting.
 - [ ] Leaving: phone taken out of the car (key still in) → absent ~75 s after the last answer.
 - [ ] Two phones in the car at once (second person enrolled with `!pair`).
 - [x] An iPhone (desk, 2026-12-20): enrolled from the page (Security Request), detected by its
