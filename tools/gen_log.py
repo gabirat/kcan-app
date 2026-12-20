@@ -10,8 +10,10 @@ starts, a refuel, high-load counter wrap) from REAL frames:
     odometer / tank / range - are re-emitted on their real schedule with real payloads of
     the same state, only the decoded bytes are overwritten from a simple car model.
 
-Scenarios also contain "(t) presence MASK" lines (who is in the car - stand-in for the BLE
-layer, bit i = registered person i).
+Scenarios also contain "(t) presence MASK" lines (who is in the car, bit i = registered
+person i), or - BLE scenarios - the advertisements the ESP32 would scan: "(t) ble ADDR RSSI"
+with Resolvable Private Addresses made from each person's IRK (header "# PERSON id irk name"),
+rotating every ~15 min, with Android-like gaps and foreign devices around.
 
 Every log gets a sidecar <name>.expected.json with the ground truth (fuel counted by the
 "DME", odometer, refuels, terminal sequence, trip segments per set of people) that
@@ -27,6 +29,7 @@ from assumptions noted below. Never use these logs to verify NEW decoding.
     python tools/gen_log.py refuel --seed 2 --minimal # only the decoded IDs
 """
 import argparse
+import hashlib
 import json
 import math
 import random
@@ -74,6 +77,83 @@ RANGE_L_PER_100 = 8.2      # KOMBI range: real 48.5 L -> 591 km
 DEBOUNCE_S = 30            # presence change must hold this long to split a segment
 GRACE_S = 90               # changes within this time after the trip start relabel segment 1
 MARGIN_S = 5               # scenarios keep this far from the thresholds above (no ambiguity)
+# BLE presence - must match PresenceConfig in include/ble_presence.h
+SIGHTINGS_TO_ARRIVE = 2
+ARRIVE_WINDOW_S = 60
+ABSENT_AFTER_S = 75
+MIN_RSSI = -110
+RPA_ROTATE_S = 900         # phones change their RPA about every 15 min
+
+# Registered phones of the BLE scenarios: adv = mean advertising interval (s), gap_p = chance
+# per advert of a silent gap (Android-like), gap = its length range (s, < ABSENT_AFTER_S).
+PHONES = {
+    0: dict(name="Gabriel", adv=1.2, gap_p=0.0, gap=(0, 0)),
+    1: dict(name="Ola", adv=2.5, gap_p=0.03, gap=(20, 45)),
+    2: dict(name="Kuba", adv=1.0, gap_p=0.01, gap=(10, 30)),
+}
+
+
+def person_irk(pid):
+    return hashlib.sha256(f"kcan-person-{pid}".encode()).digest()[:16]
+
+
+# ---- AES-128 encrypt (FIPS-197) + Bluetooth ah() - same as include/ble_presence.h ----
+def _sbox():
+    sb, p, q = [0] * 256, 1, 1
+    while True:
+        p = p ^ ((p << 1) & 0xFF) ^ (0x1B if p & 0x80 else 0)
+        q ^= q << 1; q ^= q << 2; q ^= q << 4; q &= 0xFF
+        if q & 0x80:
+            q ^= 0x09
+        x = q ^ ((q << 1) | (q >> 7)) ^ ((q << 2) | (q >> 6)) ^ ((q << 3) | (q >> 5)) ^ ((q << 4) | (q >> 4))
+        sb[p] = (x ^ 0x63) & 0xFF
+        if p == 1:
+            break
+    sb[0] = 0x63
+    return sb
+
+
+SBOX = _sbox()
+
+
+def _xt(x):
+    return ((x << 1) ^ (0x1B if x & 0x80 else 0)) & 0xFF
+
+
+def aes128(key, block):
+    rk, rcon = list(key), 1
+    while len(rk) < 176:
+        t = rk[-4:]
+        if len(rk) % 16 == 0:
+            t = [SBOX[t[1]] ^ rcon, SBOX[t[2]], SBOX[t[3]], SBOX[t[0]]]
+            rcon = _xt(rcon)
+        rk += [rk[-16 + k] ^ t[k] for k in range(4)]
+    s = [b ^ k for b, k in zip(block, rk[:16])]
+    for rnd in range(1, 11):
+        t = [SBOX[s[(i + 4 * (i % 4)) % 16]] for i in range(16)]
+        if rnd < 10:
+            for c in range(0, 16, 4):
+                a = t[c:c + 4]
+                al = a[0] ^ a[1] ^ a[2] ^ a[3]
+                t[c:c + 4] = [a[0] ^ al ^ _xt(a[0] ^ a[1]), a[1] ^ al ^ _xt(a[1] ^ a[2]),
+                              a[2] ^ al ^ _xt(a[2] ^ a[3]), a[3] ^ al ^ _xt(a[3] ^ a[0])]
+        s = [b ^ k for b, k in zip(t, rk[16 * rnd:16 * rnd + 16])]
+    return bytes(s)
+
+
+def ble_ah(irk, prand):
+    e = aes128(irk, bytes(13) + prand.to_bytes(3, "big"))
+    return int.from_bytes(e[13:], "big")
+
+
+assert aes128(bytes(range(16)), bytes.fromhex("00112233445566778899aabbccddeeff")).hex() == \
+    "69c4e0d86a7b0430d8cdb78070b4c55a"
+assert ble_ah(bytes.fromhex("ec0234a357c8ad05341010a60a397d9b"), 0x708194) == 0x0DFBAA
+
+
+def make_rpa(irk, rng):
+    prand = rng.getrandbits(22) | 0x400000          # top bits 01 = resolvable private
+    return prand.to_bytes(3, "big") + ble_ah(irk, prand).to_bytes(3, "big")
 
 
 def load_source(path):
@@ -141,8 +221,19 @@ class Sim:
     """Car model + frame writer. Scenario functions call the step methods in order."""
 
     def __init__(self, tpl, seed, *, ambient=6.0, coolant=None, odo_km=238109.4, tank_l=48.6,
-                 minimal=False, t0=30.0):
+                 minimal=False, t0=30.0, ble=False, noise_devices=4):
         self.tpl, self.rng, self.minimal = tpl, random.Random(seed), minimal
+        self.ble = ble
+        self.brng = random.Random(seed * 7919 + 1)   # BLE randomness kept apart from the car model
+        self.phys = 0                   # who is physically in the car (BLE scenarios)
+        self.next_adv = {p: t0 + self.brng.uniform(0, 2) for p in PHONES}
+        self.rpa = {}                   # person -> (address, valid until)
+        self.noise = [(make_rpa(os_irk, self.brng), 0.8 + 0.1 * k)
+                      for k, os_irk in enumerate(person_irk(100 + k) for k in range(noise_devices))]
+        self.noise_next = [t0 + self.brng.uniform(0, 1) for _ in self.noise]
+        self.sightings = []             # registered-phone adverts with model state (ground truth)
+        self.sleeps = []                # (start, end) of bus-asleep periods
+        self.passby = []                # (t, person): a single advert from outside the car
         self.t = t0
         self.ambient = ambient
         self.coolant = ambient if coolant is None else coolant
@@ -158,7 +249,7 @@ class Sim:
         self.counter_live = False
         self.stop_t = None              # time of last engine off (key to 0x41)
         self.stop_rpm = 0.0
-        self.noise = 1.0
+        self.fnoise = 1.0
         self.lines = []
         self.truth = {"runs": [], "refuels": [], "terminals": [0x00], "events": []}
         self.odo_start = int(self.odo)
@@ -193,7 +284,7 @@ class Sim:
         if p_kw < 0 and self.rpm > CUTOFF_RPM:
             return 0.0                                          # overrun cut-off
         idle = IDLE_UL_S * (self.rpm / IDLE_WARM_RPM) ** 1.1    # 3400 rpm no load -> ~1100 (real ~1100)
-        return min(MAX_UL_S, idle + max(0.0, p_kw) * UL_PER_KWH_S) * self.noise
+        return min(MAX_UL_S, idle + max(0.0, p_kw) * UL_PER_KWH_S) * self.fnoise
 
     def advance(self, t, v_of_t, a_mps2):
         while self.t < t - 1e-9:
@@ -245,7 +336,7 @@ class Sim:
         elif can_id == ID_ENGINE:
             d[0] = max(0, min(255, int(round(self.coolant)) + 48))
             d[4], d[5] = self.counter & 0xFF, self.counter >> 8
-            self.noise = max(0.7, 1.0 + self.rng.gauss(0, 0.08))   # per-100 ms injection jitter
+            self.fnoise = max(0.7, 1.0 + self.rng.gauss(0, 0.08))   # per-100 ms injection jitter
         elif can_id == ID_KOMBI:
             odo = int(self.odo)
             d[0], d[1], d[2] = odo & 0xFF, (odo >> 8) & 0xFF, (odo >> 16) & 0xFF
@@ -274,12 +365,29 @@ class Sim:
         while self.queue and self.queue[0][0] < t0 + dur:
             pt, mask = self.queue.pop(0)
             ev.append((max(pt, t0), 2, mask, None))
+        if self.ble:
+            ev += self.ble_events(t0, t0 + dur)
+            ev += [(t, 5, p, None) for t, p in self.passby if t0 <= t < t0 + dur]
         ev.sort(key=lambda e: e[0])
         for t, kind, can_id, data in ev:
             self.advance(t, v_of_t, a)
             if kind == 2:
-                self.lines.append(f"({t:.6f}) presence {can_id:X}")
                 self.pevents.append({"t": t, "mask": can_id, "cum_ul": self.cum_ul(), "odo": int(self.odo)})
+                if self.ble:
+                    self.phys = can_id
+                    self.lines.append(f"# SYN t={t:.1f} people physically in the car: 0x{can_id:X}")
+                else:
+                    self.lines.append(f"({t:.6f}) presence {can_id:X}")
+                continue
+            if kind == 3:                                   # advert of a registered phone
+                if self.phys >> can_id & 1:
+                    self.ble_line(t, can_id)
+                continue
+            if kind == 5:                                   # registered phone walking past
+                self.ble_line(t, can_id, rssi=-82)
+                continue
+            if kind == 4:                                   # foreign device
+                self.lines.append(f"({t:.6f}) ble {data.hex().upper()} {int(self.brng.gauss(-75, 8))}")
                 continue
             if kind == 0:
                 data = self.decoded_frame(can_id, t)
@@ -287,6 +395,76 @@ class Sim:
                     self.fuel_trace.append([round(t, 2), self.cum_ul()])
             self.lines.append(f"({t:.6f}) can0 {can_id:03X}#{data.hex().upper()}")
         self.advance(t0 + dur, v_of_t, a)
+
+    # ---------------- BLE ----------------
+    def ble_events(self, t0, t1):
+        """Advert times in [t0, t1): registered phones (kind 3, emitted only while the person is
+        in the car) and foreign devices (kind 4). The ESP32 scans while the key is in."""
+        ev, scanning = [], self.terminal != 0x00
+        for p, ph in PHONES.items():
+            t = self.next_adv[p]
+            while t < t1:
+                if t >= t0 and scanning:
+                    ev.append((t, 3, p, None))
+                t += ph["adv"] * self.brng.uniform(0.7, 1.3)
+                if self.brng.random() < ph["gap_p"]:
+                    t += self.brng.uniform(*ph["gap"])
+            self.next_adv[p] = t
+        for k, (addr, per) in enumerate(self.noise):
+            t = self.noise_next[k]
+            while t < t1:
+                if t >= t0 and scanning:
+                    ev.append((t, 4, k, addr))
+                t += per * self.brng.uniform(0.8, 1.2)
+            self.noise_next[k] = t
+        return ev
+
+    def ble_line(self, t, p, rssi=None):
+        addr, until = self.rpa.get(p, (None, 0))
+        if t >= until:
+            addr = make_rpa(person_irk(p), self.brng)
+            self.rpa[p] = (addr, t + RPA_ROTATE_S + self.brng.uniform(-60, 60))
+        if rssi is None:
+            rssi = int(self.brng.gauss(-96, 3)) if self.brng.random() > 0.05 else -115  # A55-like; 5 % too weak
+        self.lines.append(f"({t:.6f}) ble {addr.hex().upper()} {rssi}")
+        self.sightings.append({"t": t, "p": p, "rssi": rssi, "cum_ul": self.cum_ul(), "odo": int(self.odo)})
+
+    def asleep_until(self, t):
+        for a, b in self.sleeps:
+            if a <= t < b:
+                return b
+        return t
+
+    def ble_presence_events(self):
+        """Mirror of PresenceTracker: (decision time, effective time, mask, fuel/odo at effect)."""
+        out, end_t = [], self.t
+        for p in PHONES:
+            sl = [s for s in self.sightings if s["p"] == p and s["rssi"] >= MIN_RSSI]
+            present, count, first, last = False, 0, None, None
+            for s in sl + [None]:
+                t = s["t"] if s else end_t + 1e9
+                if present and t > last["t"] + ABSENT_AFTER_S:
+                    dec = self.asleep_until(last["t"] + ABSENT_AFTER_S)
+                    if dec <= end_t:
+                        out.append(dict(dec_t=dec, eff=last, p=p, on=False))
+                    present, count = False, 0
+                if s is None:
+                    break
+                if not present:
+                    if count == 0 or t > first["t"] + ARRIVE_WINDOW_S:
+                        first, count = s, 0
+                    count += 1
+                    if count >= SIGHTINGS_TO_ARRIVE:
+                        present = True
+                        out.append(dict(dec_t=t, eff=first, p=p, on=True))
+                last = s
+        out.sort(key=lambda e: e["dec_t"])
+        mask, events = 0, []
+        for e in out:
+            mask = mask | (1 << e["p"]) if e["on"] else mask & ~(1 << e["p"])
+            events.append({"dec_t": e["dec_t"], "t": e["eff"]["t"], "mask": mask,
+                           "cum_ul": e["eff"]["cum_ul"], "odo": e["eff"]["odo"]})
+        return events
 
     def mark(self, text):
         self.lines.append(f"# SYN t={self.t:.1f} {text}")
@@ -303,6 +481,10 @@ class Sim:
         self.queue.append((self.t + dt, mask))
         self.queue.sort()
 
+    def passby_in(self, dt, person):
+        """A registered phone outside the car is seen exactly once (must not count as present)."""
+        self.passby.append((self.t + dt, person))
+
     def off(self, dur):
         self.set_terminal(0x00)
         self.segment(dur)
@@ -313,6 +495,7 @@ class Sim:
         assert not self.running and self.terminal == 0x00
         assert not self.queue or self.queue[0][0] >= self.t + dur, "no presence changes while asleep"
         self.mark(f"bus asleep {dur:.0f} s")
+        self.sleeps.append((self.t, self.t + int(dur * 10) * 0.1))
         for _ in range(int(dur * 10)):
             self.t += 0.1
             self.coolant -= (self.coolant - self.ambient) * 0.1 / 1800.0
@@ -394,36 +577,45 @@ class Sim:
         self.set_terminal(0x00)
 
     def expected_segments(self):
-        """Ground truth segments from the trip/segment rules (see include/trips.h)."""
-        ev, runs = self.pevents, self.truth["runs"]
+        """Ground truth segments from the trip/segment rules (see include/trips.h). Each event
+        is decided at dec_t and takes effect at t (BLE: first / last sighting)."""
+        ev = self.ble_presence_events() if self.ble else [dict(e, dec_t=e["t"]) for e in self.pevents]
+        runs = self.truth["runs"]
         eff = []
-        for k, e in enumerate(ev):                  # effective = stable for DEBOUNCE_S
-            gap = ev[k + 1]["t"] - e["t"] if k + 1 < len(ev) else 1e9
-            assert abs(gap - DEBOUNCE_S) > MARGIN_S, f"presence at {e['t']:.1f}: too close to debounce"
-            if gap >= DEBOUNCE_S:
-                eff.append(e)
+        for k, e in enumerate(ev):          # commits after DEBOUNCE_S unless replaced before
+            commit = max(e["dec_t"], e["t"] + DEBOUNCE_S)
+            nxt = ev[k + 1]["dec_t"] if k + 1 < len(ev) else 1e18
+            assert abs(nxt - commit) > MARGIN_S, f"presence at {e['t']:.1f}: too close to debounce"
+            if nxt > commit:
+                eff.append(dict(e, commit=commit))
         segs, mask, k = [], 0, 0
         for n, r in enumerate(runs):
-            while k < len(eff) and eff[k]["t"] < r["crank_t"]:
+            while k < len(eff) and eff[k]["commit"] < r["crank_t"]:
                 mask = eff[k]["mask"]
                 k += 1
             tank = sum(1 for rf in self.truth["refuels"] if rf["t"] < r["crank_t"])
             seg = {"trip": n + 1, "people": mask, "tank": tank, "start_ul": r["cum_start_ul"],
                    "odo_start": r["odo_start"]}
-            while k < len(eff) and eff[k]["t"] < r["stop_t"]:
+            seg_t, first = r["crank_t"], True
+            while k < len(eff) and eff[k]["commit"] < r["stop_t"]:
                 e = eff[k]
                 k += 1
-                assert e["t"] + DEBOUNCE_S + MARGIN_S < r["stop_t"], f"presence at {e['t']:.1f}: too close to stop"
-                assert abs(e["t"] - r["crank_t"] - GRACE_S) > MARGIN_S, f"presence at {e['t']:.1f}: too close to grace"
+                where = f"presence at {e['t']:.1f} (decided {e['dec_t']:.1f})"
+                assert abs(e["commit"] - r["crank_t"]) > MARGIN_S, f"{where}: too close to start"
+                assert e["commit"] + MARGIN_S < r["stop_t"], f"{where}: too close to stop"
+                assert abs(e["t"] - r["crank_t"] - GRACE_S) > MARGIN_S, f"{where}: too close to grace"
+                in_grace = first and e["t"] < r["crank_t"] + GRACE_S
+                assert in_grace or abs(e["t"] - seg_t) > MARGIN_S, f"{where}: too close to segment start"
                 if e["mask"] == mask:
                     continue
                 mask = e["mask"]
-                if e["t"] < r["crank_t"] + GRACE_S:
+                if in_grace or e["t"] <= seg_t:
                     seg["people"] = mask
                 else:
                     segs.append(dict(seg, end_ul=e["cum_ul"], odo_end=e["odo"], end="presence"))
                     seg = {"trip": n + 1, "people": mask, "tank": tank, "start_ul": e["cum_ul"],
                            "odo_start": e["odo"]}
+                    seg_t, first = e["t"], False
             segs.append(dict(seg, end_ul=r["cum_end_ul"], odo_end=r["odo_end"], end="trip end"))
         for s in segs:
             s["fuel_l"] = (s.pop("end_ul") - s.pop("start_ul")) / 1e6
@@ -434,6 +626,9 @@ class Sim:
         self.truth.update(
             segments=self.expected_segments(),
             presence=[[round(e["t"], 3), e["mask"]] for e in self.pevents],
+            ble_presence=[[round(e["dec_t"], 3), round(e["t"], 3), e["mask"]]
+                          for e in (self.ble_presence_events() if self.ble else [])],
+            ble_sightings=len(self.sightings),
             fuel_trace=self.fuel_trace,
             scenario=name, seed=seed, source=src.name, synthetic=True,
             fuel_total_l=self.total_counted / 1e6, odo_start=self.odo_start, odo_end=int(self.odo),
@@ -527,11 +722,36 @@ def sc_highway_wrap(s):
     s.off(30)
 
 
+def sc_ble_city(s):
+    """BLE: persons 0 + 1 get in before the start, 1 (Android-like gaps) gets out after ~7 min,
+    2 walks past at ~3 min (one advert), gets in after ~10 min; RPAs rotate, foreign devices."""
+    s.presence_in(3, 0x3)
+    s.off(10)
+    s.start()
+    s.presence_in(400, 0x1)
+    s.presence_in(600, 0x5)
+    s.passby_in(180, 2)             # person 2 walks past the car at a stop: one advert only
+    s.idle(30)
+    s.drive(CITY + CITY)
+    s.idle(10)
+    s.stop()
+    s.key_out()
+    s.off(30)
+
+
+def sc_ble_multi(s):
+    """BLE: trip with nobody, long park, trip where 0 joins 1 midway, restart from KL R where 2
+    replaces 0 shortly after the start (grace)."""
+    sc_multi_start(s)
+
+
 SCENARIOS = {
     "drive_city":   (sc_drive_city,   dict(ambient=4.0)),
     "multi_start":  (sc_multi_start,  dict(ambient=8.0, tank_l=36.2)),
     "refuel":       (sc_refuel,       dict(ambient=10.0, coolant=40.0, tank_l=12.3)),
     "highway_wrap": (sc_highway_wrap, dict(ambient=12.0, coolant=88.0, tank_l=40.4)),
+    "ble_city":     (sc_ble_city,     dict(ambient=5.0, tank_l=30.0, ble=True)),
+    "ble_multi":    (sc_ble_multi,    dict(ambient=8.0, tank_l=36.2, ble=True)),
 }
 
 
@@ -548,6 +768,8 @@ def generate(name, out_dir, tpl, src=DEFAULT_SRC, seed=1, minimal=False):
               f"{' minimal' if minimal else ''} source={Path(src).name}",
               f"# {(fn.__doc__ or '').strip().splitlines()[0]}",
               "# Decoded IDs 0AA 130 1D0 330 come from a model; all other IDs show a parked car."]
+    if sim.ble:
+        header += [f"# PERSON {p} {person_irk(p).hex()} {ph['name']}" for p, ph in PHONES.items()]
     log.write_text("\n".join(header + sim.lines) + "\n", newline="\n")
     (out_dir / f"{name}.expected.json").write_text(json.dumps(truth, indent=1) + "\n", newline="\n")
     return log, truth

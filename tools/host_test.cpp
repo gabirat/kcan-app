@@ -1,4 +1,4 @@
-// Run the decoder + trip tracker on a log file directly on the PC, no ESP32 needed.
+// Run the whole pipeline (FuelApp: decoder, trips, BLE presence) on a log file on the PC.
 //   g++ -std=c++17 -O2 -Iinclude tools/host_test.cpp -o host_test && ./host_test logs/session1.log
 //
 // Options:
@@ -11,8 +11,7 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
-#include "carcore.h"
-#include "trips.h"
+#include "app.h"
 #include "tripstore_file.h"
 
 void hostLog(const char* fmt, ...) {
@@ -75,14 +74,17 @@ int main(int argc, char** argv) {
   if (file && !file->pathOk()) { fprintf(stderr, "store path too long: %s\n", dir); return 1; }
   if (!keep) store.wipe();
 
-  CarDecoder car(hostLog);
-  TripTracker trips(store, hostLog);
-  trips.begin();
+  FuelApp app(store, hostLog);
+  app.begin();
+  CarDecoder& car = app.car;
+  TripTracker& trips = app.trips;
 
   char line[512];
   Frame f;
   uint64_t pt;
   uint32_t mask;
+  uint8_t addr[6];
+  int8_t rssi;
   long n = 0;
   bool powerLoss = false;
   bool carryPresence = false;           // --start-at: BLE would re-detect who is in the car
@@ -92,13 +94,19 @@ int main(int argc, char** argv) {
       if (startAt >= 0 && f.t_us < startAt * 1e6) continue;
       if (stopAt >= 0 && f.t_us >= stopAt * 1e6) { powerLoss = true; break; }
       if (carryPresence) { trips.setPresence(carriedMask, f.t_us); carryPresence = false; }
-      car.handle(f);
-      trips.update(car.st);
+      app.frame(f);
       n++;
     } else if (parsePresence(line, pt, mask)) {
       if (startAt >= 0 && pt < startAt * 1e6) { carriedMask = mask; carryPresence = true; continue; }
       if (stopAt >= 0 && pt >= stopAt * 1e6) { powerLoss = true; break; }
-      trips.setPresence(mask, pt);
+      app.presenceLine(mask, pt);
+    } else if (parseBle(line, pt, addr, rssi)) {
+      if (startAt >= 0 && pt < startAt * 1e6) continue;
+      if (stopAt >= 0 && pt >= stopAt * 1e6) { powerLoss = true; break; }
+      app.ble(addr, rssi, pt);
+    } else if (!strncmp(line, "# PERSON ", 9)) {
+      int id = parsePersonLine(line, app.people);
+      if (id >= 0) printf("registered person %d: %s\n", id, app.people.slot[id].name);
     }
   }
   fclose(fp);

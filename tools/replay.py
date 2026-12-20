@@ -4,8 +4,9 @@
     python tools/replay.py logs/session1.log --port COM5 --speed 5
     python tools/replay.py logs/synthetic/refuel.log --port COM5 --speed 8 --wipe --dump
 
-Forwards frame lines and "(t) presence MASK" lines (synthetic logs; stand-in for BLE), each
-with a " *XXXX" CRC so the ESP32 drops lines damaged by lost UART bytes.
+Forwards frame lines, "(t) presence MASK" and "(t) ble ADDR RSSI" lines (synthetic logs: who is
+in the car / scanned phone adverts), each with a " *XXXX" CRC so the ESP32 drops lines damaged
+by lost UART bytes. "# PERSON id irk name" header lines register the phones first (RAM only).
 --wipe deletes the trips stored on the ESP32 first, --dump prints them (+ link stats) at the end.
 --stop-at / --start-at replay only part of the log: opening the port resets the ESP32, so
 "--stop-at S" followed by "--start-at S+3" is a power loss mid-drive (as host_test --stop-at).
@@ -35,22 +36,28 @@ ap.add_argument("--stop-at", type=float, help="stop at this log time (s), no dum
 a = ap.parse_args()
 sys.stdout.reconfigure(errors="replace")  # bootloader garbage on non-UTF-8 consoles
 
-rx = re.compile(rb"\((\d+\.\d+)\) (?:can0 [0-9A-Fa-f]+#[0-9A-Fa-f]*|presence ([0-9A-Fa-f]+))")
+rx = re.compile(rb"\((\d+\.\d+)\) (?:can0 [0-9A-Fa-f]+#[0-9A-Fa-f]*|presence ([0-9A-Fa-f]+)"
+                rb"|ble [0-9A-Fa-f]{12} -?\d+)")
+rx_person = re.compile(rb"^# PERSON (\d+) ([0-9a-fA-F]{32}) (.*?)\s*$")
 
 
 def wire(body):
     line = body + b" *%04X\n" % (zlib.crc32(body) & 0xFFFF)
-    if b" presence " in body:
-        line *= 3  # idempotent on the ESP32; a dropped presence line would change segments
+    if b" presence " in body or b" ble " in body:
+        line *= 3  # presence is idempotent, ble copies are dropped as "not newer" by the ESP32
     return line
 
 
 frames = []
+people = []
 carried = None  # last presence before --start-at: BLE would find the phones again after a reboot
 with open(a.log, "rb") as f:
     for line in f:
         m = rx.search(line)
         if not m:
+            pm = rx_person.match(line)
+            if pm:
+                people.append(b"!person %s %s %s\n" % pm.groups())
             continue
         t = float(m.group(1))
         if a.start_at is not None and t < a.start_at:
@@ -83,6 +90,9 @@ threading.Thread(target=reader, daemon=True).start()
 if a.wipe:
     ser.write(b"!wipe\n")
     time.sleep(0.5)
+for cmd in people:
+    ser.write(cmd)
+    time.sleep(0.05)
 
 try:
     while True:

@@ -89,7 +89,17 @@ Known issue: GPIO18 → LV4 link measured broken on 2026-12-13 (STB held high by
 
 ## One-time setup per person
 1. Join car Wi-Fi once, open the page (captive portal pops it up), tap "Register me", enter name.
-2. ESP32 opens a short BLE pairing window; phone pairs, ESP32 stores the phone's IRK.
+   (Until the web UI exists: serial command `!pair [id] [name]`.)
+2. ESP32 opens a short BLE pairing window (120 s): it advertises as a BLE keyboard "FuelSplit"
+   (HID is a device class both Android and iOS pair from system settings, no app). The phone
+   pairs ("Just Works", bonding, LE Secure Connections) and hands over its IRK in key
+   distribution; the ESP32 stores it in `people.bin` and deletes the bond right away.
+   Bluedroid stores keys LSB-first – verified with the first real phone (2026-12-20): the
+   reversed IRK resolves the phone's connection RPA. The firmware reads the IRK from
+   `esp_ble_get_bond_device_list()` itself: `BLE.getPeerIRK()` (Arduino-ESP32 4.0) compares
+   addresses including their type and builds bonded ones as Public, so it never finds a phone
+   connecting with a random address. If a bond exists but enrollment did not finish:
+   `!bonds RPA` shows it, `!adopt ID RPA NAME` registers it. `!trace S` lists every advertiser.
 3. Phone "forgets" the ESP32 Bluetooth device (IRK stays valid; avoids auto-reconnect, esp. if a keyboard/HID profile is used for pairing on Android).
 4. Turn OFF Auto-Join (iOS) / Auto-connect (Android) for the car Wi-Fi, so phones never silently join a no-internet network.
 5. Optional: Add to Home Screen.
@@ -104,8 +114,29 @@ Known issue: GPIO18 → LV4 link measured broken on 2026-12-13 (STB held high by
 - A PWA needs HTTPS for its service worker; the ESP32 serves plain HTTP on a local IP, and an HTTPS-hosted PWA can't call it (mixed content). The page served by the ESP32 is offline by nature.
 
 ## Presence / segment logic
-- Scan BLE every ~10 s while ignition on; resolve rotating addresses against stored IRKs.
+- Scan BLE while the key is in (terminal != off) or a trip is open; resolve rotating addresses against stored IRKs.
 - Phone counts as present after 2 sightings, absent after ~60–90 s unseen (hysteresis).
+
+Implemented in `include/ble_presence.h` + `include/app.h` (2026-12-20):
+| Rule | Value / behaviour |
+|------|-------------------|
+| Scan | Passive (no scan requests - phones never see the ESP32), interval 100 ms / window 90 ms, no duplicate filter (every advert is a sighting), restarted every 60 s; adverts go from the BT task through a 64-entry queue to `loop()` |
+| Resolve | RPA (top bits 01): `ah(IRK, prand) == hash`, AES-128 in software (~1 per registered person per new address); results cached for 64 addresses (also misses: foreign devices). Identity address matched too |
+| Arrive | **2 sightings** with RSSI ≥ **−110 dBm** within **60 s**; effective at the *first* sighting |
+| Leave | **75 s** without a sighting; effective at the *last* sighting |
+| Segments | Presence changes go to `TripTracker::setPresence(mask, effectiveT)` → debounce 30 s from the effective time, split back-dated via a 240 s fuel/odometer history (1 entry / s) |
+| Registry | Max 32 people, `people.bin` (64-byte records, magic + CRC32), written via tmp + rename |
+| Poll | Classic BT remote name request to each registered phone with a public identity address (`PhonePoller`): present phones every **20 s**, after a first answer **5 s**, absent ones every **30 s**; one request at a time (a miss blocks ~5.1 s of radio time, an answer takes 0.1–2 s). An answer counts as a sighting. Only while scanning (key in / trip open). The ESP32 stays non-connectable / non-discoverable on Classic BT |
+| Time base | Frame time: `esp_timer` in the car, log time in replay |
+
+Measured with the Samsung A55 (2026-12-20, desk): present 12 s after scanning started; Bluetooth
+off → no answers, absent 75 s after the last sighting; Bluetooth on → present within 1 s (advert
+burst), then 12/12 answers in 0.4–0.6 s. Name requests are active radio traffic (not passive) –
+Bluetooth only, never the car bus.
+
+Synthetic BLE scenarios (`ble_city`, `ble_multi` in gen_log.py) model per-phone advertising
+intervals with jitter, Android-like silent gaps of 10–45 s, 5 % adverts too weak, RPA rotation
+every ~15 min, 4 foreign devices and a registered phone walking past once (must not count).
 - Segment cost = litres × price of current tank; split equally among the set, or "Unknown" if empty.
 
 Implemented in `include/trips.h` (2026-12-20):
@@ -117,7 +148,7 @@ Implemented in `include/trips.h` (2026-12-20):
 | Grace | Changes within **90 s** of trip start relabel the first segment instead of splitting (phones are found after the start) |
 | Tank | Counter of refuels seen (0 = tank before the first detected refuel); each segment stores its tank number, cost = litres × price of that tank |
 | Odometer | 0x330 snapshot at boundaries: 1 km resolution, up to 10 s old |
-| Storage | LittleFS (`spiffs` partition, 1.375 MB) at `/littlefs`: `trips.bin` append-only log of 48-byte records (magic + CRC32, segments and refuels); `open.bin` checkpoint of the open segment, replaced atomically (write tmp + rename) every **30 s** |
+| Storage | LittleFS (`spiffs` partition, 896 KB with `huge_app.csv`) at `/littlefs`: `trips.bin` append-only log of 48-byte records (magic + CRC32, segments and refuels); `open.bin` checkpoint of the open segment, replaced atomically (write tmp + rename) every **30 s** |
 | Power loss | On boot the checkpoint is appended as a "recovered" segment; at most ~30 s of fuel lost (simulated: 0.07 L at motorway load). Torn appends are skipped by resyncing on magic + CRC |
 | Not persisted | Current presence (BLE re-detects after reboot, grace covers it); pending changes |
 
@@ -136,7 +167,26 @@ separate task does not help, the flash write disables the cache for the ISR on b
 - New phone / factory reset → re-register.
 - Old Philips-branded TJA1055T stock → keep 2–3 spares.
 
+## Partitions
+`huge_app.csv` since step 4 (2026-12-20): Bluedroid brings the app to 1.19 MB (90 % of the
+default 1.25 MB slot), Wi-Fi + web server will not fit. 3 MB app, **no OTA**, 896 KB LittleFS
+(≈ 18 000 records). Changing the partition table wipes LittleFS.
+
 ## Open items
+- Advert rate of each phone (`!trace`). Samsung A55 (2026-12-20, 10 cm from the ESP32): locked =
+  ~2 adverts/s, gaps ≤ 3.4 s, one RPA for > 5 min, but only **−90…−103 dBm** (other devices in the
+  room −65); unlocked = sparser, several RPAs per minute. The RSSI threshold was lowered from −90
+  to −110 for it. In the car (phone in a pocket, ~1 m) it may drop below the ESP32's sensitivity –
+  test there first; iPhones still untested.
+- **Samsung A55, 3-min trace with Bluetooth off/on (2026-12-20):** IRK-resolvable adverts come
+  only in bursts (user interaction, Bluetooth switched on: 3–94 adverts, then silence; 90 s with
+  none → absent). The phone's steady beacons (~3/s, −73…−84 dBm, the strongest of the phone) use
+  **non-resolvable** private addresses rotating every ~30–40 s, by design not linkable to an IRK
+  (likely Find My Device / SmartThings Find). An earlier steady RPA (2 min at 2/s) stopped later.
+  → Passive IRK resolution alone is not reliable for this Android phone. **Decision (2026-12-20):
+  poll each phone over Classic BT** (remote name request to its public identity address from
+  pairing) in addition to the passive scan – no app, works for Android and iOS; rejected: a
+  beacon app per phone (Android kills background apps, everyone has to install it).
 - Calibrate 0x1D0 counter units (counts → litres) refuel-to-refuel; confirm 0x330 byte 3 litres during a refuel.
 - Speed / distance (0x1A6) needs a drive.
 - Log a real drive + a refuel to extend the replay test set.

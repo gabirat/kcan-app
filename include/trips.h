@@ -4,7 +4,9 @@
 //           running edge, closes when the engine stops (or 10 s after a failed start).
 // Segment = part of a trip with one constant set of people (bitmask, bit i = registered
 //           person i, 0 = "Unknown"). A presence change splits the segment once it has been
-//           stable for debounceS; the split is back-dated to the moment of the change.
+//           stable for debounceS; the split is back-dated to the moment of the change. Changes
+//           may be reported late with their real (past) time - e.g. BLE decides "absent" 75 s
+//           after the last sighting - and are back-dated using a ~4 min fuel/odometer history.
 //           Changes settled within graceS of the trip start apply to the whole first segment
 //           (phones are found a few seconds after the start - no tiny "Unknown" segments).
 // Tank    = number of refuels seen so far; a segment's cost = litres x price of its tank
@@ -156,16 +158,16 @@ class TripTracker {
     store_.clearOpen();
   }
 
-  // Presence from the BLE layer (bitmask of registered people currently in the car).
+  // Presence from the BLE layer (bitmask of registered people in the car), effective at t_us
+  // (may lie in the past, up to the history length).
   void setPresence(uint32_t mask, uint64_t t_us) {
     if (mask == people_) { hasPending_ = false; return; }
     if (hasPending_ && mask == pendingMask_) return;
     hasPending_ = true;
     pendingMask_ = mask;
     pendingT_ = t_us;
-    pendingFuel_ = lastFuel_;
-    pendingOdo_ = lastOdo_;
-    maybeCommit(t_us);
+    stateAt(t_us, pendingFuel_, pendingOdo_);
+    maybeCommit(t_us > lastT_ ? t_us : lastT_);
   }
 
   // Call after every CarDecoder::handle().
@@ -202,6 +204,11 @@ class TripTracker {
     if (st.running && !open_) openTrip(t, st.fuelTotalUl);
     lastFuel_ = st.fuelTotalUl;
     lastT_ = t;
+    if (histN_ == 0 || t >= hist_[(histHead_ + kHist - 1) % kHist].t + 1000000ULL) {
+      hist_[histHead_] = {t, lastFuel_, lastOdo_};
+      histHead_ = (histHead_ + 1) % kHist;
+      if (histN_ < kHist) histN_++;
+    }
 
     maybeCommit(t);
 
@@ -237,6 +244,12 @@ class TripTracker {
   Segment seg_{};
   uint64_t segStartT_ = 0, segStartFuel_ = 0, tripStartT_ = 0, lastCheckpointT_ = 0;
 
+  // fuel / odometer history, one entry per second (back-dating late presence changes)
+  struct Snap { uint64_t t, fuel; uint32_t odo; };
+  static constexpr int kHist = 240;
+  Snap hist_[kHist];
+  int histHead_ = 0, histN_ = 0;
+
   uint32_t people_ = 0;
   bool hasPending_ = false;
   uint32_t pendingMask_ = 0, pendingOdo_ = 0;
@@ -252,7 +265,29 @@ class TripTracker {
     }
   }
 
+  // Fuel and odometer at time t: interpolated from the history, current values for t >= now.
+  void stateAt(uint64_t t, uint64_t& fuel, uint32_t& odo) const {
+    fuel = lastFuel_;
+    odo = lastOdo_;
+    if (t >= lastT_ || histN_ == 0) return;
+    const Snap* next = nullptr;                      // walk back from the newest entry
+    for (int k = 1; k <= histN_; k++) {
+      const Snap& s = hist_[(histHead_ + kHist - k) % kHist];
+      if (s.t <= t) {
+        fuel = s.fuel;
+        odo = s.odo;
+        uint64_t nt = next ? next->t : lastT_, nf = next ? next->fuel : lastFuel_;
+        if (nt > s.t) fuel += (nf - s.fuel) * (t - s.t) / (nt - s.t);
+        return;
+      }
+      next = &s;
+    }
+    fuel = next->fuel;                               // older than the history: oldest entry
+    odo = next->odo;
+  }
+
   void resync(const CarState& st) {
+    histN_ = 0;
     lastFuel_ = st.fuelTotalUl;
     lastT_ = st.lastT;
     lastFuelT_ = st.lastT;
