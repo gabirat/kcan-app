@@ -39,6 +39,24 @@ inline bool parseCandump(const char* s, Frame& f) {
   return true;
 }
 
+// Presence line (synthetic logs / replay only - stands in for the BLE layer until it exists):
+// "(12.345678) presence 3" = bitmask of registered people in the car, hex.
+inline bool parsePresence(const char* s, uint64_t& t_us, uint32_t& mask) {
+  const char* p = strchr(s, '(');
+  if (!p) return false;
+  char* e;
+  unsigned long sec = strtoul(p + 1, &e, 10);
+  if (*e != '.') return false;
+  unsigned long us = strtoul(e + 1, &e, 10);
+  if (*e != ')') return false;
+  p = strstr(e, " presence ");
+  if (!p) return false;
+  mask = (uint32_t)strtoul(p + 10, &e, 16);
+  if (e == p + 10) return false;
+  t_us = (uint64_t)sec * 1000000ULL + us;
+  return true;
+}
+
 typedef void (*LogFn)(const char* fmt, ...);
 
 struct CarState {
@@ -61,6 +79,8 @@ struct CarState {
   uint8_t  tankL = 0;
   uint16_t rangeKm = 0;
   uint8_t  tankAtStop = 0;       // tank level when the engine last stopped (refuel detection)
+  uint32_t refuelCount = 0;      // refuels detected since boot
+  uint8_t  refuelFromL = 0, refuelToL = 0;   // last refuel
   // housekeeping
   uint64_t lastT = 0;
   uint64_t lastPrintT = 0;
@@ -141,6 +161,9 @@ class CarDecoder {
           if (!st.running && st.tankAtStop && st.tankL >= st.tankAtStop + 5) {
             log_("[%7.1fs] REFUEL detected: %u L -> %u L (+%u L)\n", f.t_us / 1e6,
                  st.tankAtStop, st.tankL, st.tankL - st.tankAtStop);
+            st.refuelCount++;
+            st.refuelFromL = st.tankAtStop;
+            st.refuelToL = st.tankL;
             st.tankAtStop = st.tankL;
           }
         }

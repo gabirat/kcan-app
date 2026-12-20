@@ -10,9 +10,12 @@ starts, a refuel, high-load counter wrap) from REAL frames:
     odometer / tank / range - are re-emitted on their real schedule with real payloads of
     the same state, only the decoded bytes are overwritten from a simple car model.
 
+Scenarios also contain "(t) presence MASK" lines (who is in the car - stand-in for the BLE
+layer, bit i = registered person i).
+
 Every log gets a sidecar <name>.expected.json with the ground truth (fuel counted by the
-"DME", odometer, refuels, terminal sequence) that tools/check_synthetic.py compares with
-host_test output.
+"DME", odometer, refuels, terminal sequence, trip segments per set of people) that
+tools/check_synthetic.py compares with host_test output.
 
 LIMITS - the logs are synthetic: undecoded IDs (e.g. 0x1A6 speed candidate, 0x349 fuel
 senders) still show a parked car. Behaviour that was not observed on the car (KOMBI tank
@@ -66,6 +69,11 @@ GEAR_RPM_PER_KMH = [125, 70, 47, 36, 28]   # 5-speed, ~2800 rpm @ 100 km/h in 5t
 GEAR_UP_KMH = [15, 30, 50, 70]
 CUTOFF_RPM = 1300          # overrun fuel cut-off above this rpm
 RANGE_L_PER_100 = 8.2      # KOMBI range: real 48.5 L -> 591 km
+
+# ---- trip / segment rules - must match TripConfig in include/trips.h ----
+DEBOUNCE_S = 30            # presence change must hold this long to split a segment
+GRACE_S = 90               # changes within this time after the trip start relabel segment 1
+MARGIN_S = 5               # scenarios keep this far from the thresholds above (no ambiguity)
 
 
 def load_source(path):
@@ -156,6 +164,13 @@ class Sim:
         self.odo_start = int(self.odo)
         self.total_counted = 0
         self._run_rec = None
+        self.in_run = False             # from cranking until engine off
+        self.queue = []                 # scheduled presence changes (t, mask)
+        self.pevents = []               # emitted presence changes with model state
+        self.fuel_trace = []            # [t, cumulative fuel ul] about once a second
+
+    def cum_ul(self):
+        return self.total_counted + (int(self.acc_ul) if self.in_run else 0)
 
     # ---------------- model ----------------
     def idle_rpm(self):
@@ -256,11 +271,20 @@ class Sim:
             while n * per + off < t0 + dur - 1e-9:
                 ev.append((n * per + off, 0, can_id, None))
                 n += 1
+        while self.queue and self.queue[0][0] < t0 + dur:
+            pt, mask = self.queue.pop(0)
+            ev.append((max(pt, t0), 2, mask, None))
         ev.sort(key=lambda e: e[0])
         for t, kind, can_id, data in ev:
             self.advance(t, v_of_t, a)
+            if kind == 2:
+                self.lines.append(f"({t:.6f}) presence {can_id:X}")
+                self.pevents.append({"t": t, "mask": can_id, "cum_ul": self.cum_ul(), "odo": int(self.odo)})
+                continue
             if kind == 0:
                 data = self.decoded_frame(can_id, t)
+                if can_id == ID_RPM and (not self.fuel_trace or t - self.fuel_trace[-1][0] >= 1.0):
+                    self.fuel_trace.append([round(t, 2), self.cum_ul()])
             self.lines.append(f"({t:.6f}) can0 {can_id:03X}#{data.hex().upper()}")
         self.advance(t0 + dur, v_of_t, a)
 
@@ -274,6 +298,11 @@ class Sim:
             self.truth["terminals"].append(v)
 
     # ---------------- scenario steps ----------------
+    def presence_in(self, dt, mask):
+        """Schedule a presence change dt seconds from now (emitted during later steps)."""
+        self.queue.append((self.t + dt, mask))
+        self.queue.sort()
+
     def off(self, dur):
         self.set_terminal(0x00)
         self.segment(dur)
@@ -282,6 +311,7 @@ class Sim:
         """Car locked, bus asleep: no frames. A refuel happens here (KOMBI shows it on wake-up
         - assumption, not yet observed on the car)."""
         assert not self.running and self.terminal == 0x00
+        assert not self.queue or self.queue[0][0] >= self.t + dur, "no presence changes while asleep"
         self.mark(f"bus asleep {dur:.0f} s")
         for _ in range(int(dur * 10)):
             self.t += 0.1
@@ -310,7 +340,9 @@ class Sim:
         self.set_terminal(0x55)
         self.cranking, self.stop_t = True, None
         self.acc_ul, self.counter, self.counter_live = 0.0, 0, True
-        self._run_rec = {"crank_t": round(self.t, 3)}
+        self.in_run = True
+        self._run_rec = {"crank_t": round(self.t, 3), "cum_start_ul": self.total_counted,
+                         "odo_start": int(self.odo)}
         n = int(crank_s / 0.1)
         for k in range(n):                                  # cranking rpm ~100-250
             self.rpm = 100 + 150 * k / n
@@ -346,9 +378,11 @@ class Sim:
         self.set_terminal(0x41)
         counted = int(self.acc_ul)
         self.total_counted += counted
+        self.in_run = False
         rec = self._run_rec
         rec.update(stop_t=round(self.t, 3), fuel_l=counted / 1e6,
-                   fuel_after_crank_l=(counted - rec["crank_ul"]) / 1e6)
+                   fuel_after_crank_l=(counted - rec["crank_ul"]) / 1e6,
+                   cum_end_ul=self.total_counted, odo_end=int(self.odo))
         self.truth["runs"].append(rec)
         self.segment(max(dur, COUNTER_RESET_S + 0.5))
 
@@ -359,8 +393,48 @@ class Sim:
         self.segment(1.3)
         self.set_terminal(0x00)
 
+    def expected_segments(self):
+        """Ground truth segments from the trip/segment rules (see include/trips.h)."""
+        ev, runs = self.pevents, self.truth["runs"]
+        eff = []
+        for k, e in enumerate(ev):                  # effective = stable for DEBOUNCE_S
+            gap = ev[k + 1]["t"] - e["t"] if k + 1 < len(ev) else 1e9
+            assert abs(gap - DEBOUNCE_S) > MARGIN_S, f"presence at {e['t']:.1f}: too close to debounce"
+            if gap >= DEBOUNCE_S:
+                eff.append(e)
+        segs, mask, k = [], 0, 0
+        for n, r in enumerate(runs):
+            while k < len(eff) and eff[k]["t"] < r["crank_t"]:
+                mask = eff[k]["mask"]
+                k += 1
+            tank = sum(1 for rf in self.truth["refuels"] if rf["t"] < r["crank_t"])
+            seg = {"trip": n + 1, "people": mask, "tank": tank, "start_ul": r["cum_start_ul"],
+                   "odo_start": r["odo_start"]}
+            while k < len(eff) and eff[k]["t"] < r["stop_t"]:
+                e = eff[k]
+                k += 1
+                assert e["t"] + DEBOUNCE_S + MARGIN_S < r["stop_t"], f"presence at {e['t']:.1f}: too close to stop"
+                assert abs(e["t"] - r["crank_t"] - GRACE_S) > MARGIN_S, f"presence at {e['t']:.1f}: too close to grace"
+                if e["mask"] == mask:
+                    continue
+                mask = e["mask"]
+                if e["t"] < r["crank_t"] + GRACE_S:
+                    seg["people"] = mask
+                else:
+                    segs.append(dict(seg, end_ul=e["cum_ul"], odo_end=e["odo"], end="presence"))
+                    seg = {"trip": n + 1, "people": mask, "tank": tank, "start_ul": e["cum_ul"],
+                           "odo_start": e["odo"]}
+            segs.append(dict(seg, end_ul=r["cum_end_ul"], odo_end=r["odo_end"], end="trip end"))
+        for s in segs:
+            s["fuel_l"] = (s.pop("end_ul") - s.pop("start_ul")) / 1e6
+        return segs
+
     def result(self, name, seed, src):
+        assert not self.queue, "presence changes scheduled after the end of the scenario"
         self.truth.update(
+            segments=self.expected_segments(),
+            presence=[[round(e["t"], 3), e["mask"]] for e in self.pevents],
+            fuel_trace=self.fuel_trace,
             scenario=name, seed=seed, source=src.name, synthetic=True,
             fuel_total_l=self.total_counted / 1e6, odo_start=self.odo_start, odo_end=int(self.odo),
             tank_end_l=max(0, int(self.tank + 0.5)),
@@ -374,9 +448,16 @@ CITY = [(30, 10), (50, 35), (0, 20), (50, 50), (30, 15), (0, 25), (60, 60), (50,
 
 
 def sc_drive_city(s):
-    """Cold start, ~13 min of city driving (stops, 30-60 km/h), engine off, key out."""
+    """Cold start, ~13 min of city driving; person 0 found before the start, person 1 late
+    (grace), a 12 s BLE dropout (no split), person 1 leaves, person 2 joins."""
+    s.presence_in(2, 0x1)
     s.off(10)
     s.start()
+    s.presence_in(25, 0x3)          # 2nd phone found 26 s after cranking -> whole start is 0x3
+    s.presence_in(250, 0x1)         # BLE dropout of person 1 ...
+    s.presence_in(262, 0x3)         # ... back after 12 s -> no split
+    s.presence_in(400, 0x1)         # person 1 gets out
+    s.presence_in(600, 0x5)         # person 2 gets in
     s.idle(30)
     s.drive(CITY + CITY)
     s.idle(10)
@@ -386,7 +467,8 @@ def sc_drive_city(s):
 
 
 def sc_multi_start(s):
-    """Three runs: short cold trip, long park (bus asleep), trip, restart from KL R, trip."""
+    """Three runs: short trip with nobody detected, long park (bus asleep), trip where person 0
+    joins person 1 midway, restart from KL R where person 2 replaces person 0."""
     s.off(10)
     s.start()
     s.idle(20)
@@ -395,12 +477,15 @@ def sc_multi_start(s):
     s.key_out()
     s.off(15)
     s.sleep(900)
+    s.presence_in(1, 0x2)
     s.off(5)
     s.start()
+    s.presence_in(150, 0x3)
     s.idle(15)
     s.drive(CITY[6:] + CITY[:3])
     s.stop(dur=20)                  # stay in KL R, then start again
     s.start()
+    s.presence_in(40, 0x6)
     s.idle(10)
     s.drive(CITY[3:8] + [(0, 5)])
     s.stop()
@@ -409,7 +494,8 @@ def sc_multi_start(s):
 
 
 def sc_refuel(s):
-    """Low tank, drive, park, refuel +31 L while the bus sleeps, drive on."""
+    """Low tank, drive, park, refuel +31 L while the bus sleeps, drive on (person 0 only)."""
+    s.presence_in(1, 0x1)
     s.off(10)
     s.start()
     s.idle(20)
@@ -429,7 +515,8 @@ def sc_refuel(s):
 
 def sc_highway_wrap(s):
     """Warm engine, motorway at 130-140 km/h with full-throttle bursts: the 0x1D0 counter
-    wraps every ~8-25 s."""
+    wraps every ~8-25 s. Three people the whole way."""
+    s.presence_in(1, 0x7)
     s.off(8)
     s.start()
     s.idle(10)
@@ -492,6 +579,9 @@ def main():
         runs = ", ".join(f"{r['fuel_l']:.4f}" for r in t["runs"])
         print(f"{log}: {t['frames']} frames, runs [{runs}] L, total {t['fuel_total_l']:.4f} L, "
               f"odo {t['odo_start']}->{t['odo_end']}, refuels {len(t['refuels'])}")
+        for g in t["segments"]:
+            print(f"    trip {g['trip']} people=0x{g['people']:X} tank {g['tank']}: {g['fuel_l']:.6f} L, "
+                  f"odo {g['odo_start']}-{g['odo_end']} ({g['end']})")
 
 
 if __name__ == "__main__":

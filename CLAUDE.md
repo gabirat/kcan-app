@@ -16,7 +16,8 @@ changing decoding or architecture). Car test-session checklist: `docs/car-sessio
 - **Never transmit on the car's bus.** TWAI must stay in `TWAI_MODE_LISTEN_ONLY`. No ACKs, no
   error frames, no diagnostic requests. (The TJA1055 itself runs in normal mode – see below –
   so listen-only safety comes from the ESP32 CAN controller.)
-- Keep `include/carcore.h` free of Arduino/ESP-IDF dependencies so it builds on the PC too.
+- Keep `include/*.h` (carcore, trips, tripstore_file) free of Arduino/ESP-IDF dependencies so
+  they build on the PC too.
   Hardware-specific code lives in `src/`.
 - Any new decoding must be verified against a real log in `logs/` (host test or replay), not
   only against community docs for other BMW models.
@@ -61,12 +62,15 @@ Not yet verified (needs a drive): speed / distance (0x1A6 is a candidate).
 
 ## Code layout
 ```
-include/carcore.h     Frame struct, candump line parser, CarDecoder (state + events). Arduino-free.
+include/carcore.h     Frame struct, candump/presence line parsers, CarDecoder (state + events). Arduino-free.
+include/trips.h       TripTracker: trips, segments per set of people, tanks; record format; TripStore API
+include/tripstore_file.h  TripStore on stdio files (ESP32: LittleFS at /littlefs; PC: any dir)
 src/main.cpp          ESP32 entry: frame source (TWAI in env:car, USB serial in env:replay) -> CarDecoder
 tools/replay.py       Streams a candump log to the ESP32 (env:replay) over USB at N× speed
 tools/host_test.cpp   Runs CarDecoder over a log on the PC (fastest feedback loop)
 tools/gen_log.py      Synthetic scenario logs (drive, multi-start, refuel, wrap) + ground-truth JSON
 tools/check_synthetic.py  Generates all scenarios, runs host_test, compares with the ground truth
+tools/check_esp32.py  Same scenarios replayed into the real ESP32 (env:replay) + real reboot test
 logs/                 Real K-CAN captures from the car (candump format) = test fixtures
 docs/                 Decisions, decoded IDs, hardware notes, car-session checklist
 ```
@@ -75,10 +79,16 @@ docs/                 Decisions, decoded IDs, hardware notes, car-session checkl
 PlatformIO (installed on the owner's Windows PC, VS Code extension; CLI `pio` may need
 `%USERPROFILE%\.platformio\penv\Scripts` on PATH).
 
+Python tools run from the project venv (`.venv`, git-ignored; ESP32 DevKit = COM5 on the owner's PC):
+```bash
+python -m venv .venv && .venv/Scripts/python -m pip install -r tools/requirements.txt
+```
+
 ```bash
 pio run -e replay                       # build replay firmware (default env)
 pio run -e replay -t upload             # flash it
-python tools/replay.py logs/2026-12-20_parked_coldstart_revs.log --port COM5 --speed 5
+.venv/Scripts/python tools/replay.py logs/2026-12-20_parked_coldstart_revs.log --port COM5 --speed 8 --wipe --dump
+.venv/Scripts/python tools/check_esp32.py --port COM5   # synthetic scenarios on the ESP32, ~12 min
 pio run -e car -t upload                # firmware for the car (real K-CAN)
 pio device monitor -b 921600            # serial monitor (close it before replay.py)
 ```
@@ -89,30 +99,38 @@ g++ -std=c++17 -O2 -Iinclude tools/host_test.cpp -o host_test
 ./host_test logs/2026-12-20_parked_coldstart_revs.log
 ```
 Expected for that log: ignition sequence 00→40→41→45→55→45→41→40→00, engine run ≈ 0.2167 L,
-total 0.2177 L, odo 238109, range 591, tank 48–49 L.
+total 0.2177 L, odo 238109, range 591, tank 48–49 L, one segment (trip 1, Unknown, 0.217747 L).
+Options: `--store DIR [--keep]` file store instead of memory, `--stop-at S` / `--start-at S`
+simulate a power loss / reboot mid-log.
 
 On the owner's PC g++ lives in WSL (`Ubuntu-24.04`). Synthetic scenarios (regression check of the decoder):
 ```bash
-python3 tools/check_synthetic.py           # builds ./host_test if missing; expect 4/4 PASS
+python3 tools/check_synthetic.py           # builds ./host_test if missing; expect 5/5 PASS
 python tools/gen_log.py --all              # only write logs/synthetic/*.log (+ .expected.json) for replay
 ```
 Synthetic logs model only the decoded IDs (0AA, 130, 1D0, 330); every other ID is looped from the
-parked log. Never use them to verify new decoding.
+parked log. Never use them to verify new decoding. They also carry `(t) presence MASK` lines
+(stand-in for BLE until step 4); replay.py forwards them, `--wipe` / `--dump` manage the ESP32 store.
+Trip/segment rules in gen_log.py (DEBOUNCE_S, GRACE_S) must match `TripConfig` in trips.h.
 
-Python tools need `pip install -r tools/requirements.txt`.
+Status: decoder + trip tracker verified with the host test on the PC against the real log,
+4 synthetic scenarios and a simulated power loss (2026-12-20), and on the ESP32 via replay
+(real log at 8x = identical to host_test; check_esp32.py, incl. a real reboot with LittleFS recovery).
 
-Status: decoder verified with the host test on the PC and against 4 synthetic scenarios.
+Replay link: replay.py adds a CRC to every line; the ESP32 drops damaged lines (`!stats`). Flash
+writes (LittleFS) stall the UART and TWAI ISRs (not in IRAM in the Arduino sdkconfig) for up to
+~125 ms, so a few lines / CAN frames are lost per write. Harmless for fuel (cumulative counter,
+delta mod 65536) – but keep flash writes rare and never rely on every frame arriving.
 `env:replay` and `env:car` build cleanly (2026-12-20; only warning: legacy TWAI driver deprecated
 in Arduino-ESP32 3.x). Replay on the real ESP32 not yet re-run.
 
 ## Roadmap (next steps, in order)
-1. Build `env:replay` and `env:car`; run replay against the log, compare with host test output.
-2. Synthetic log generator (`tools/gen_log.py`): from real frames, create scenarios that the
+1. ~~Build `env:replay` and `env:car`; run replay against the log, compare with host test output.~~ Done.
+2. ~~Synthetic log generator~~ – done (`tools/gen_log.py`): from real frames, create scenarios that the
    parked log lacks – driving (odometer ticking), several engine starts, a +30 L refuel
    (0x330 byte 3 jump), counter wrap at high load. Use them as host-test fixtures.
-3. Trips & segments in core: segment = continuous period with the same set of people;
-   snapshot fuel counter + odometer at boundaries; persist to flash (NVS/LittleFS) so a power
-   loss never loses data. Cost = litres × price of the current tank.
+3. ~~Trips & segments in core~~ – done (`include/trips.h`, rules in docs/decisions.md).
+   Open: price per tank (REC_PRICE record, entered on the web page), tank 0 price.
 4. BLE presence: register phones once (bonding, store IRK), then passively scan and resolve
    rotating addresses. Present after 2 sightings, absent after ~60–90 s unseen. Changes of
    the present set split segments (with debounce). Nobody detected → "Unknown".

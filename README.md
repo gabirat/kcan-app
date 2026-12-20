@@ -10,8 +10,8 @@ detects which friends' phones are in the car over BLE, so fuel costs can be spli
 Quick start:
 ```bash
 pio run -e replay -t upload
-pip install -r tools/requirements.txt
-python tools/replay.py logs/2026-12-20_parked_coldstart_revs.log --port COM5 --speed 5
+python -m venv .venv && .venv/Scripts/python -m pip install -r tools/requirements.txt
+.venv/Scripts/python tools/replay.py logs/2026-12-20_parked_coldstart_revs.log --port COM5 --speed 8 --wipe --dump
 ```
 
 Details, decoded CAN IDs and the roadmap: `CLAUDE.md` and `docs/decisions.md`.

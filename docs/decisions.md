@@ -103,11 +103,33 @@ Known issue: GPIO18 → LV4 link measured broken on 2026-12-13 (STB held high by
 - Safari on iOS has no Web Bluetooth, and web pages can't advertise BLE anyway → detection must be done by the ESP32 scanning.
 - A PWA needs HTTPS for its service worker; the ESP32 serves plain HTTP on a local IP, and an HTTPS-hosted PWA can't call it (mixed content). The page served by the ESP32 is offline by nature.
 
-## Presence / segment logic (draft)
+## Presence / segment logic
 - Scan BLE every ~10 s while ignition on; resolve rotating addresses against stored IRKs.
 - Phone counts as present after 2 sightings, absent after ~60–90 s unseen (hysteresis).
-- On presence-set change: close segment (fuel counter + odometer snapshot), open new one.
 - Segment cost = litres × price of current tank; split equally among the set, or "Unknown" if empty.
+
+Implemented in `include/trips.h` (2026-12-20):
+| Rule | Value / behaviour |
+|------|-------------------|
+| Trip | One engine run: opens at the first 0x1D0 counter increment (cranking fuel included) or the running edge; closes on engine stop, or 10 s without fuel after a start that never ran |
+| People | Bitmask, bit i = registered person i (max 32); 0 = Unknown. Several present → fuel split equally (remainder µl to lowest bits, exact) |
+| Split | Presence change must hold **30 s** (debounce); the split is back-dated to the moment of the change (fuel/odometer snapshot taken then). A change still pending at engine stop does not split |
+| Grace | Changes within **90 s** of trip start relabel the first segment instead of splitting (phones are found after the start) |
+| Tank | Counter of refuels seen (0 = tank before the first detected refuel); each segment stores its tank number, cost = litres × price of that tank |
+| Odometer | 0x330 snapshot at boundaries: 1 km resolution, up to 10 s old |
+| Storage | LittleFS (`spiffs` partition, 1.375 MB) at `/littlefs`: `trips.bin` append-only log of 48-byte records (magic + CRC32, segments and refuels); `open.bin` checkpoint of the open segment, replaced atomically (write tmp + rename) every **30 s** |
+| Power loss | On boot the checkpoint is appended as a "recovered" segment; at most ~30 s of fuel lost (simulated: 0.07 L at motorway load). Torn appends are skipped by resyncing on magic + CRC |
+| Not persisted | Current presence (BLE re-detects after reboot, grace covers it); pending changes |
+
+Measured on the ESP32 (replay, 2026-12-20): a LittleFS append / checkpoint blocks for up to
+~125 ms. UART and TWAI ISRs are not in IRAM (Arduino sdkconfig), so during a write the UART FIFO
+(128 B) and the TWAI RX FIFO (64 B ≈ 5 frames) overflow. In the car this means a few lost K-CAN
+frames per write (~1 per 30 s while driving) – fuel is unaffected because 0x1D0 is a cumulative
+counter. After a UART FIFO overflow the ESP32 sometimes re-delivers the last ~128 bytes
+(duplicate lines, valid CRC) - a duplicated 0x1D0 would be counted twice. Replay protects itself
+with a CRC per line and drops frames that are not newer than the previous one. If frame loss ever matters: fewer writes,
+or a custom sdkconfig with CONFIG_TWAI_ISR_IN_IRAM (ESP-IDF / Arduino as a component) - a
+separate task does not help, the flash write disables the cache for the ISR on both cores.
 
 ## Risks to test early
 - Android phones advertise BLE less consistently than iPhones → test each friend's phone.

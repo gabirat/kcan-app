@@ -18,3 +18,6 @@ __pycache__/
 
 # raw PlatformIO monitor captures (clean them before adding to logs/)
 platformio-device-monitor-*.log
+
+# Python virtualenv
+.venv/
