@@ -1,0 +1,118 @@
+# CLAUDE.md – fuel-splitter firmware (kcan_app)
+
+## What this is
+An ESP32 device for a **BMW E87 116i (2006)** that friends share. It tracks **who is in the car**
+(BLE detection of registered phones) and **how much fuel was used** (from the car's K-CAN bus),
+so fuel costs can be split fairly. Balances are shown on a web page served by the ESP32 over its
+own Wi-Fi hotspot; settling happens outside the device (Tricount).
+
+Owner: Gabriel (product owner by trade, comfortable with code, learning ESP32/embedded).
+Explanations can be technical; keep answers concise. Conversation language with the owner may be Polish or English.
+
+Full decision log, decoded CAN IDs and hardware notes: **`docs/decisions.md`** (read it before
+changing decoding or architecture). Car test-session checklist: `docs/car-sessions.md`.
+
+## Golden rules
+- **Never transmit on the car's bus.** TWAI must stay in `TWAI_MODE_LISTEN_ONLY`. No ACKs, no
+  error frames, no diagnostic requests. (The TJA1055 itself runs in normal mode – see below –
+  so listen-only safety comes from the ESP32 CAN controller.)
+- Keep `include/carcore.h` free of Arduino/ESP-IDF dependencies so it builds on the PC too.
+  Hardware-specific code lives in `src/`.
+- Any new decoding must be verified against a real log in `logs/` (host test or replay), not
+  only against community docs for other BMW models.
+- The ESP32 is powered from permanent 12 V in the car: power use when the car is off matters
+  (deep sleep, wake on CAN is planned).
+
+## Hardware
+- ESP32-WROOM-32 DevKit (CP2102), Arduino framework via PlatformIO.
+- CAN transceiver: **TJA1055T** (ISO 11898-3 low-speed fault-tolerant, 5 V) on a DIP adapter,
+  BSS138 level shifter between 5 V transceiver and 3.3 V ESP32.
+- K-CAN: 100 kbit/s. Tapped at the radio quadlock: pin 11 = CAN H, pin 9 = CAN L, pin 12 = GND,
+  pin 15 = permanent 12 V.
+
+| ESP32 | Shifter | TJA1055T |
+|-------|---------|----------|
+| GPIO17 (TWAI TX) | LV1→HV1 | 2 TXD |
+| GPIO16 (TWAI RX) | LV2←HV2 | 3 RXD |
+| GPIO21 | LV3←HV3 | 4 ERR (active low; meaningful only in normal mode) |
+| GPIO18 | LV4→HV4 | 5 STB (active low) |
+| GPIO19 | LV5→HV5 | 6 EN |
+
+- TJA1055 must run in **normal mode (STB=H, EN=H)**; its listen-only mode (EN=L) never received
+  frames in the car.
+- VCC 5.1 V from a step-down (the DevKit 5V pin gives only ~4.7 V); BAT 12 V via 220 Ω.
+- Known HW issue: GPIO18 → LV4 link was measured broken (STB held high by shifter pull-up).
+  Must be fixed before implementing transceiver sleep / wake-up.
+
+## Decoded K-CAN (verified on this car, log 2026-12-20)
+| ID | Bytes | Meaning |
+|----|-------|---------|
+| 0x0AA | 4–5 LE / 4 | RPM (0xFFFF = invalid / ignition off), 10 Hz |
+| 0x130 | 0 | Terminal: 0x00 off, 0x40 key in, 0x41 KL R, 0x45 KL15 ignition, 0x55 cranking |
+| 0x1D0 | 0 | Coolant °C = value − 48 |
+| 0x1D0 | 4–5 LE | **Fuel consumption counter**, mod 65536, 10 Hz. 0 before start, counts while running, freezes at engine off, **resets to 0 ~6 s after engine off**. Units assumed µl (to be calibrated refuel-to-refuel) |
+| 0x330 | 0–2 LE | Odometer km (matches dashboard), every ~10 s |
+| 0x330 | 3 | Fuel in tank, litres (likely) – planned refuel detection |
+| 0x330 | 6–7 LE >> 4 | Range km (matches dashboard) |
+| 0x349 | 0–1, 2–3 LE | Two fuel-level sender raw values (noisy) |
+| 0x380 | 0–6 | Last 7 VIN chars, ASCII |
+
+Not yet verified (needs a drive): speed / distance (0x1A6 is a candidate).
+
+## Code layout
+```
+include/carcore.h     Frame struct, candump line parser, CarDecoder (state + events). Arduino-free.
+src/main.cpp          ESP32 entry: frame source (TWAI in env:car, USB serial in env:replay) -> CarDecoder
+tools/replay.py       Streams a candump log to the ESP32 (env:replay) over USB at N× speed
+tools/host_test.cpp   Runs CarDecoder over a log on the PC (fastest feedback loop)
+logs/                 Real K-CAN captures from the car (candump format) = test fixtures
+docs/                 Decisions, decoded IDs, hardware notes, car-session checklist
+```
+
+## Build / run
+PlatformIO (installed on the owner's Windows PC, VS Code extension; CLI `pio` may need
+`%USERPROFILE%\.platformio\penv\Scripts` on PATH).
+
+```bash
+pio run -e replay                       # build replay firmware (default env)
+pio run -e replay -t upload             # flash it
+python tools/replay.py logs/2026-12-20_parked_coldstart_revs.log --port COM5 --speed 5
+pio run -e car -t upload                # firmware for the car (real K-CAN)
+pio device monitor -b 921600            # serial monitor (close it before replay.py)
+```
+
+Host test (needs g++ – on Windows e.g. MSYS2/MinGW or WSL):
+```bash
+g++ -std=c++17 -O2 -Iinclude tools/host_test.cpp -o host_test
+./host_test logs/2026-12-20_parked_coldstart_revs.log
+```
+Expected for that log: ignition sequence 00→40→41→45→55→45→41→40→00, engine run ≈ 0.2167 L,
+total 0.2177 L, odo 238109, range 591, tank 48–49 L.
+
+Python tools need `pip install -r tools/requirements.txt`.
+
+Status: decoder verified with the host test on the PC. The ESP32 firmware (`src/main.cpp`)
+was written but **not yet compiled** at the time of the first commit – first task is to build
+both envs and fix anything that breaks.
+
+## Roadmap (next steps, in order)
+1. Build `env:replay` and `env:car`; run replay against the log, compare with host test output.
+2. Synthetic log generator (`tools/gen_log.py`): from real frames, create scenarios that the
+   parked log lacks – driving (odometer ticking), several engine starts, a +30 L refuel
+   (0x330 byte 3 jump), counter wrap at high load. Use them as host-test fixtures.
+3. Trips & segments in core: segment = continuous period with the same set of people;
+   snapshot fuel counter + odometer at boundaries; persist to flash (NVS/LittleFS) so a power
+   loss never loses data. Cost = litres × price of the current tank.
+4. BLE presence: register phones once (bonding, store IRK), then passively scan and resolve
+   rotating addresses. Present after 2 sightings, absent after ~60–90 s unseen. Changes of
+   the present set split segments (with debounce). Nobody detected → "Unknown".
+5. Web UI on the ESP32 hotspot (captive portal): register person, enter refuel amount paid,
+   balances per person, reassign "Unknown" segments.
+6. Power: deep sleep with wake on CAN activity (TJA1055 INH/sleep) – after the GPIO18 fix.
+
+## Decisions (short)
+Phones detected via BLE IRK (Android + iOS, passive) · data offline on ESP32, plain web page
+over its own Wi-Fi (no app, no Web Bluetooth/PWA) · fuel from DME counter 0x1D0 · constant
+12 V + deep sleep · several phones present → split equally · refuel detected by tank jump,
+amount entered on the web page · device only shows balances, settling in Tricount · final
+mount behind the glovebox near the junction box · K-CAN only, never transmit.

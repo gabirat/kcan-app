@@ -1,0 +1,122 @@
+# Fuel cost splitter – decisions (updated 2026-12-20)
+
+Car: BMW E87 116i, 2006 (pre-03/2007 → K-line on OBD, no CAN on OBD port).
+
+| # | Topic | Decision |
+|---|-------|----------|
+| 1 | Who's in the car | Phone detection over BLE using each phone's IRK (one-time pairing with ESP32), Android + iOS; fully passive afterwards |
+| 2 | UI / data | Data offline on ESP32; plain web page served by ESP32 over its own Wi-Fi hotspot (no native app, no Web Bluetooth) |
+| 3 | Fuel per trip | DME fuel-consumption counter from K-CAN: **0x1D0 bytes 4–5** (found 2026-12-20, see below) |
+| 4 | Power | Constant 12 V (KL30 fuse tap) + deep sleep, wake on CAN activity |
+| 5 | Several phones present | Travelling together → cost split equally among all detected phones |
+| 6 | Fuel price | Device detects refuel (tank level jump); refueler enters amount paid on web page |
+| 7 | Settlement | Device only displays balances; settling done externally in Tricount |
+| 8 | Mounting | Hidden behind glovebox, near junction box (K-CAN, PT-CAN, fuse taps) |
+| 9 | No phone detected | Segment assigned to "Unknown"; can be reassigned later on the web page |
+| 10 | People change mid-trip | Trip split into segments; new segment whenever the set of detected phones changes (with debounce) |
+| 11 | Seamlessness | One-time setup per person; recognition needs no Wi-Fi connection; Wi-Fi only joined on demand |
+| 12 | CAN transceiver | Plain TJA1055T (SO-14; /3 not available locally) + BSS138 level-shifter module (5 ch: RXD, TXD, EN, STB, ERR) between 5 V transceiver and 3.3 V ESP32; K-CAN only. **Transceiver in normal mode (STB=H, EN=H), TWAI controller in listen-only** – transceiver listen-only mode (EN=L) never received in the car |
+| 13 | Development without the car | Firmware core (`carcore.h`) is Arduino-free; PlatformIO env `replay` reads candump lines over USB from `tools/replay.py`; `tools/host_test.cpp` runs the same decoder on a log on the PC |
+
+OBD port: debugging only, not for the final install.
+
+## Decoded K-CAN IDs (E87, from car logs 2026-12-20)
+Dashboard at the time of the log: odometer 238 109 km, range 591 km, fuel gauge ≈ 7/8.
+
+| ID | Rate | Bytes | Meaning | Status |
+|----|------|-------|---------|--------|
+| 0x0AA | 10 Hz | 4–5 LE / 4 | Engine RPM (0xFFFF = invalid, ignition off) | confirmed (idle ~1090 cold → ~800 warm, holds 1500/2500/3400) |
+| 0x130 | ~10 Hz | 0 | Terminal status: 0x00 off/key out, 0x40 key in, 0x41 KL R, 0x45 KL15 (ignition), 0x55 cranking | confirmed |
+| 0x1D0 | 10 Hz | 0 | Coolant temp, value − 48 °C (6 °C cold start → 54 °C) | likely |
+| 0x1D0 | 10 Hz | 1 | Oil temp?, value − 48 °C (9 → 34 °C) | likely |
+| 0x1D0 | 10 Hz | **4–5 LE** | **Fuel consumption counter**, wraps at 65536. 0 before start, counts while engine runs, freezes at engine off, **resets to 0 ~6 s after engine off** | confirmed counter; units probably µl (warm idle ≈ 230/s ≈ 0.83 L/h, 3400 rpm ≈ 1100/s ≈ 4 L/h) – calibrate refuel-to-refuel |
+| 0x330 | 0.1 Hz | 0–2 LE | Odometer in km (0x03A21D = 238 109) | confirmed (matches dashboard) |
+| 0x330 | 0.1 Hz | 3 | Fuel in tank, litres (0x30/0x31 = 48/49 L; gauge ≈ 7/8) | likely |
+| 0x330 | 0.1 Hz | 6–7 LE >> 4 | Range in km (0x24FC >> 4 = 591 km) | confirmed (matches dashboard) |
+| 0x349 | ~5 Hz | 0–1, 2–3 LE | Two fuel-level sender values (noisy, sloshing) | likely |
+| 0x380 | rare | 0–6 | VIN last 7 chars, ASCII | confirmed |
+
+Firmware implications:
+- Accumulate 0x1D0 counter deltas (modulo 65536) only while engine runs; treat a drop to 0 after engine off as a reset, not a wrap.
+- One engine run of ~7.3 min (cold, mostly idle + revs) = 217 747 counts (≈ 0.22 L if µl). Host test reproduces this (0.2167 L for the run).
+- Refuel detection (decision #6): 0x330 byte 3 (litres) is a clean candidate – jump of several litres while parked.
+- 0x330 comes only every ~10 s → odometer resolution 1 km, updated slowly; fine for segment distances.
+
+## CAN buses in the E87 (research 2026-12-04)
+| Bus | Speed | Physical layer | Carries | Transceiver |
+|-----|-------|----------------|---------|-------------|
+| K-CAN (body) | 100 kbps | Low-speed fault-tolerant, ISO 11898-3 | CAS terminal status, KOMBI (odometer, range, tank level), climate, doors, lights; DME/DSC data gatewayed from PT-CAN by junction box (e.g. RPM, injection/fuel rate) | TJA1055 family – standard HS transceivers (MCP2551, TJA1050, SN65HVD230) are NOT reliable here |
+| PT-CAN (powertrain) | 500 kbps | High-speed, ISO 11898-2 | DME, DSC, EGS, EKP | 3.3 V HS transceiver (SN65HVD230 / TJA1051T/3) |
+| F-CAN (chassis) | 500 kbps | High-speed | Steering angle sensor (SZL) ↔ DSC | not needed |
+| MOST | optical | – | audio/infotainment | not needed |
+| OBD (pre-03/2007) | K-line | – | diagnostics | debugging only |
+
+PT-CAN not needed: the fuel-consumption counter is forwarded to K-CAN.
+
+## Tap point used for prototyping (2026-12-20)
+- Radio quadlock: pin 11 = K-CAN H (≈ 0 V), pin 9 = K-CAN L (≈ 5 V), pin 12 = GND, pin 15 = permanent 12 V (KL30).
+
+## Behind the glovebox – what to expect (research 2026-12-09)
+- Junction box = interior fuse box + JBE (Junction Box Electronics, the central gateway K-CAN/PT-CAN/D-CAN). Sits behind the glovebox under the instrument panel; JBE is the module clipped to the bottom of the fuse box, its harness plugs are behind/under it.
+- Fuse side is reachable through the glovebox (fuse cover at the back). Reaching the JBE plugs/harness comfortably means removing the glovebox (TIS: "remove right glovebox with housing").
+- Wire colours (E8x/E9x, verify on the car):
+  - K-CAN: twisted pair, High = orange/green (OR/GN), Low = green (GN).
+  - PT-CAN: twisted pair, High = blue/red, Low = red (500 kbps) – don't confuse.
+- JBE has several K-CAN High/Low pins (bus branches pass through it), e.g. on E9x the KOMBI K-CAN goes to JBE X14272 pin 29 (OR/GN) / 31 (GN). E87 connector/pin numbers: check in ISTA/wiring diagram for the VIN.
+- Confirm with multimeter (ignition on): K-CAN H ≈ 0–0.3 V, K-CAN L ≈ 4.7–5 V, both fluctuating; PT-CAN ≈ 2.5 V on both.
+- No 120 Ω termination on the tap (K-CAN terminates per module).
+- Twisted pairs of other colours exist (airbag, speakers) – go by colour + voltage.
+
+## Hardware notes – TJA1055T (non-/3)
+- VCC 5 V (regulator + 100 nF), BAT from KL30 12 V.
+- RTH → CANH and RTL → CANL termination resistors per datasheet (~1 kΩ for a single node).
+- Logic is 5 V: all of RXD, ERR (outputs) and TXD, EN, STB (inputs) go through the BSS138 shifter (LV = 3.3 V, HV = 5 V, common GND).
+- SO-14 → DIP adapter board for prototyping.
+- VCC from the ESP32 devkit 5V pin is only ~4.7 V (diode) – use a step-down at ~5.1 V instead.
+
+## Prototype pin map
+| ESP32 | Shifter | TJA1055T pin |
+|-------|---------|--------------|
+| GPIO17 (TWAI TX) | LV1→HV1 | 2 TXD |
+| GPIO16 (TWAI RX) | LV2←HV2 | 3 RXD |
+| GPIO21 | LV3←HV3 | 4 ERR (active low) |
+| GPIO18 | LV4→HV4 | 5 STB (active low) |
+| GPIO19 | LV5→HV5 | 6 EN |
+
+Other TJA1055 pins: 1 INH open, 7 WAKE via 10 kΩ to BAT, 8 RTH–1 kΩ–11 CANH, 9 RTL–1 kΩ–12 CANL, 10 VCC 5 V + 100 nF, 13 GND, 14 BAT 12 V + 100 nF.
+Transceiver modes: STB=H EN=H normal; STB=H EN=L power-on/listen-only (TX disabled); STB=L EN=H go-to-sleep; STB=L EN=L sleep.
+Known issue: GPIO18 → LV4 link measured broken on 2026-12-13 (STB held high by shifter pull-up) – fix before using sleep mode.
+
+## One-time setup per person
+1. Join car Wi-Fi once, open the page (captive portal pops it up), tap "Register me", enter name.
+2. ESP32 opens a short BLE pairing window; phone pairs, ESP32 stores the phone's IRK.
+3. Phone "forgets" the ESP32 Bluetooth device (IRK stays valid; avoids auto-reconnect, esp. if a keyboard/HID profile is used for pairing on Android).
+4. Turn OFF Auto-Join (iOS) / Auto-connect (Android) for the car Wi-Fi, so phones never silently join a no-internet network.
+5. Optional: Add to Home Screen.
+
+## Day-to-day
+- Recognition: passive BLE scanning only, nothing to do on the phone (Bluetooth must be on).
+- Wi-Fi joined manually only to enter a refuel amount or check balances; captive portal opens the page automatically.
+- Optional: hotspot only active while ignition on.
+
+## Why not a PWA / Web Bluetooth
+- Safari on iOS has no Web Bluetooth, and web pages can't advertise BLE anyway → detection must be done by the ESP32 scanning.
+- A PWA needs HTTPS for its service worker; the ESP32 serves plain HTTP on a local IP, and an HTTPS-hosted PWA can't call it (mixed content). The page served by the ESP32 is offline by nature.
+
+## Presence / segment logic (draft)
+- Scan BLE every ~10 s while ignition on; resolve rotating addresses against stored IRKs.
+- Phone counts as present after 2 sightings, absent after ~60–90 s unseen (hysteresis).
+- On presence-set change: close segment (fuel counter + odometer snapshot), open new one.
+- Segment cost = litres × price of current tank; split equally among the set, or "Unknown" if empty.
+
+## Risks to test early
+- Android phones advertise BLE less consistently than iPhones → test each friend's phone.
+- New phone / factory reset → re-register.
+- Old Philips-branded TJA1055T stock → keep 2–3 spares.
+
+## Open items
+- Calibrate 0x1D0 counter units (counts → litres) refuel-to-refuel; confirm 0x330 byte 3 litres during a refuel.
+- Speed / distance (0x1A6) needs a drive.
+- Log a real drive + a refuel to extend the replay test set.
+- Fix GPIO18 → LV4 (STB control) before sleep-mode work.
+- Get E87 JBE connector view / K-CAN pin numbers from ISTA (or a VIN-based wiring diagram) before de-pinning anything.
