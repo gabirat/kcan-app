@@ -114,7 +114,9 @@ inline bool parseHex(const char* s, uint8_t* out, size_t n) {
 struct Person {                 // 64 bytes, stored in flash
   uint32_t magic;               // kPersonMagic when the slot is used
   uint8_t  id;                  // bit number in the presence mask
-  uint8_t  idAddrType;          // identity address type (0 public, 1 random static)
+  uint8_t  idAddrType;          // bit 0: identity address type (0 public, 1 random static);
+                                // bit 7: retired (removed on the web page - the id is never
+                                // reused, old segments keep pointing at this person)
   uint8_t  idAddr[6];           // identity address, MSB-first (all 0 = unknown)
   uint8_t  irk[16];             // MSB-first
   char     name[32];
@@ -136,6 +138,17 @@ class PeopleRegistry {
   bool used(int id) const { return id >= 0 && id < kMaxPeople && slot[id].magic == kPersonMagic; }
   int  count() const { int n = 0; for (int i = 0; i < kMaxPeople; i++) n += used(i); return n; }
   int  firstFree() const { for (int i = 0; i < kMaxPeople; i++) if (!used(i)) return i; return -1; }
+  bool retired(int id) const { return used(id) && (slot[id].idAddrType & kRetired); }
+  bool active(int id) const { return used(id) && !(slot[id].idAddrType & kRetired); }
+  void retire(int id) {
+    if (!active(id)) return;
+    slot[id].idAddrType |= kRetired;
+    memset(slot[id].irk, 0, 16);
+    memset(slot[id].idAddr, 0, 6);
+    sealPerson(slot[id]);
+    cacheClear();
+  }
+  static constexpr uint8_t kRetired = 0x80;
 
   bool add(int id, const uint8_t irk[16], const char* name, const uint8_t* idAddr = nullptr, uint8_t idType = 0) {
     if (id < 0 || id >= kMaxPeople) return false;
@@ -159,7 +172,7 @@ class PeopleRegistry {
       if (cache_[i].valid && !memcmp(cache_[i].addr, a, 6)) return cache_[i].person;
     int found = -1;
     for (int i = 0; i < kMaxPeople && found < 0; i++) {
-      if (!used(i)) continue;
+      if (!active(i)) continue;
       static const uint8_t zero[6] = {0};
       if (memcmp(slot[i].idAddr, zero, 6) && !memcmp(slot[i].idAddr, a, 6)) found = i;
       else if (rpaMatches(slot[i].irk, a)) found = i;
@@ -264,6 +277,14 @@ class PresenceTracker {
     }
   }
 
+  // Detection is impaired right now (the shared radio is busy with the web page, BLE scanning is
+  // paused): treat present people as seen, so nobody goes absent just because we could not look.
+  // Arrivals still need real sightings.
+  void hold(uint64_t now) {
+    for (int i = 0; i < kMaxPeople; i++)
+      if (p_[i].present && now > p_[i].lastT) p_[i].lastT = now;
+  }
+
   void reset() { memset(p_, 0, sizeof p_); mask_ = 0; }
   uint32_t mask() const { return mask_; }
 
@@ -287,6 +308,10 @@ struct PollConfig {
   uint32_t presentEveryS = 20;      // present phones: 3 misses in a row -> absent (absentAfterS 75)
   uint32_t confirmEveryS = 5;       // answered once, not yet present: confirm quickly
   uint32_t absentEveryS = 30;       // absent phones: a miss costs ~5 s of radio time
+  // iPhones never answer name requests (2026-12-20): a phone that has not answered once in
+  // `silentAfter` tries is asked only every silentEveryS (it is found by its adverts instead).
+  uint32_t silentAfter = 3;
+  uint32_t silentEveryS = 300;
 };
 
 class PhonePoller {
@@ -294,7 +319,7 @@ class PhonePoller {
   explicit PhonePoller(PollConfig cfg = PollConfig()) : cfg_(cfg) {}
 
   static bool pollable(const PeopleRegistry& reg, int i) {
-    if (!reg.used(i) || reg.slot[i].idAddrType != 0) return false;   // needs a public address
+    if (!reg.active(i) || reg.slot[i].idAddrType != 0) return false;   // needs a public address
     for (int k = 0; k < 6; k++) if (reg.slot[i].idAddr[k]) return true;
     return false;
   }
@@ -311,15 +336,26 @@ class PhonePoller {
   // Result of asking person i at time t; present = person counts as present after it.
   void done(int i, bool answered, bool present, uint64_t t) {
     if (i < 0 || i >= kMaxPeople) return;
+    if (answered) answeredEver_[i] = true;
+    else if (misses_[i] < 255) misses_[i]++;
     uint32_t s = present ? cfg_.presentEveryS : answered ? cfg_.confirmEveryS : cfg_.absentEveryS;
+    if (silent(i)) s = cfg_.silentEveryS;
     due_[i] = t + s * 1000000ULL;
   }
+  bool silent(int i) const { return !answeredEver_[i] && misses_[i] >= cfg_.silentAfter; }
 
-  void reset() { memset(due_, 0, sizeof due_); rr_ = 0; }
+  void reset() {
+    memset(due_, 0, sizeof due_);
+    memset(misses_, 0, sizeof misses_);
+    memset(answeredEver_, 0, sizeof answeredEver_);
+    rr_ = 0;
+  }
 
  private:
   PollConfig cfg_;
   uint64_t due_[kMaxPeople] = {};
+  uint8_t misses_[kMaxPeople] = {};
+  bool answeredEver_[kMaxPeople] = {};
   int rr_ = 0;
 };
 

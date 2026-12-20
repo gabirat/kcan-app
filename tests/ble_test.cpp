@@ -92,6 +92,25 @@ int main() {
   pt2.update(S(301));
   CHECK(ch.size() == 4 && ch[3].mask == 0 && ch[3].t == S(225));
 
+  // hold(): while detection is impaired nobody goes absent; the clock restarts afterwards,
+  // and an absent person is not made present by it
+  {
+    std::vector<Change> c;
+    PresenceTracker pt(quiet);
+    pt.onChange(collect, &c);
+    pt.sighting(0, S(0), -60);
+    pt.sighting(0, S(1), -60);                 // present, last seen 1 s
+    for (int s = 2; s <= 200; s++) { pt.hold(S(s)); pt.update(S(s)); }   // page open 2..200 s
+    CHECK(c.size() == 1 && pt.mask() == 1);
+    pt.update(S(275));
+    CHECK(c.size() == 1);
+    pt.update(S(276));                         // 75 s after the hold ended
+    CHECK(c.size() == 2 && pt.mask() == 0 && c[1].t == S(200));
+    pt.hold(S(300));
+    pt.update(S(300));
+    CHECK(pt.mask() == 0 && c.size() == 2);
+  }
+
   // PhonePoller + FuelApp-like flow: answers -> present, 75 s of misses -> absent
   {
     PeopleRegistry reg;
@@ -116,6 +135,10 @@ int main() {
     pp.done(0, true, true, S(36));                    // present: every 20 s
     CHECK(pp.next(reg, S(37)) == 3 || pp.next(reg, S(37)) == -1);
     CHECK(pp.next(reg, S(55)) != 0);
+    // person 3 never answered: after 3 misses only every 300 s
+    pp.done(3, false, false, S(60));
+    CHECK(pp.silent(3) && !pp.silent(0));
+    CHECK(pp.next(reg, S(100)) != 3 && pp.next(reg, S(359)) != 3);
   }
   {
     std::vector<Change> c2;
