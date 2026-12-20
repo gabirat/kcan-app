@@ -1,0 +1,9 @@
+*-backups/
+*.kicad_prl
+*.lck
+fp-info-cache
+erc.rpt
+*.rpt
+_*.svg
+_*.net
+fab/

@@ -15,7 +15,7 @@ Car: BMW E87 116i, 2006 (pre-03/2007 → K-line on OBD, no CAN on OBD port).
 | 9 | No phone detected | Segment assigned to "Unknown"; can be reassigned later on the web page |
 | 10 | People change mid-trip | Trip split into segments; new segment whenever the set of detected phones changes (with debounce) |
 | 11 | Seamlessness | One-time setup per person; recognition needs no Wi-Fi connection; Wi-Fi only joined on demand |
-| 12 | CAN transceiver | Plain TJA1055T (SO-14; /3 not available locally) + BSS138 level-shifter module (5 ch: RXD, TXD, EN, STB, ERR) between 5 V transceiver and 3.3 V ESP32; K-CAN only. **Transceiver in normal mode (STB=H, EN=H), TWAI controller in listen-only** – transceiver listen-only mode (EN=L) never received in the car |
+| 12 | CAN transceiver | Plain TJA1055T (SO-14; /3 not available locally) + level-shifter module (5 ch: RXD, TXD, EN, STB, ERR; Kamami KAmodTXS0108 = TI TXS0108E, identified from photos 2026-12-20 – earlier notes said BSS138) between 5 V transceiver and 3.3 V ESP32; K-CAN only. **Transceiver in normal mode (STB=H, EN=H), TWAI controller in listen-only** – transceiver listen-only mode (EN=L) never received in the car |
 | 13 | Development without the car | Firmware core (`carcore.h`) is Arduino-free; PlatformIO env `replay` reads candump lines over USB from `tools/replay.py`; `tools/host_test.cpp` runs the same decoder on a log on the PC |
 
 OBD port: debugging only, not for the final install.
@@ -70,7 +70,13 @@ PT-CAN not needed: the fuel-consumption counter is forwarded to K-CAN.
 ## Hardware notes – TJA1055T (non-/3)
 - VCC 5 V (regulator + 100 nF), BAT from KL30 12 V.
 - RTH → CANH and RTL → CANL termination resistors per datasheet (~1 kΩ for a single node).
-- Logic is 5 V: all of RXD, ERR (outputs) and TXD, EN, STB (inputs) go through the BSS138 shifter (LV = 3.3 V, HV = 5 V, common GND).
+- Logic is 5 V: all of RXD, ERR (outputs) and TXD, EN, STB (inputs) go through the TXS0108E shifter module (LV = A side 3.3 V, HV = B side 5 V, OE high, common GND).
+- Breadboard as built (2026-12-20) is drawn in `hardware/fuelsplit.kicad_sch`: 38-pin USB-C DevKit
+  with an ESP-32U module (IPEX antenna socket – needs an external antenna), Kamami KAmodTXS0108,
+  LM2596S-ADJ module at 5.1 V feeding one 5 V rail (DevKit 5V pin, VCCB, TJA1055 VCC).
+- PCB protection (2026-12-21), only parts already at home: series 1N4007 on the 12 V input
+  (reverse polarity, ~0.8 V drop, load < 0.2 A). No TVS in stock – LM2596 is rated 40 V input;
+  a TVS (e.g. SMBJ/P6KE 24–26 V) would be the next addition. Fuse lives in the fuse tap (1–2 A).
 - SO-14 → DIP adapter board for prototyping.
 - VCC from the ESP32 devkit 5V pin is only ~4.7 V (diode) – use a step-down at ~5.1 V instead.
 

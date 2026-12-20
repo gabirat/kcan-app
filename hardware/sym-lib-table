@@ -1,0 +1,4 @@
+(sym_lib_table
+	(version 7)
+	(lib (name "fuelsplit")(type "KiCad")(uri "${KIPRJMOD}/fuelsplit.kicad_sym")(options "")(descr "FuelSplit custom symbols"))
+)

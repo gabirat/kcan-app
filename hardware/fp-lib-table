@@ -1,0 +1,4 @@
+(fp_lib_table
+	(version 7)
+	(lib (name "fuelsplit")(type "KiCad")(uri "${KIPRJMOD}/fuelsplit.pretty")(options "")(descr "FuelSplit module footprints"))
+)
