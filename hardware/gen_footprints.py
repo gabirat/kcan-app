@@ -6,8 +6,9 @@ Dimensions measured by Gabriel (2026-12-21); origin = pad 1, KiCad PCB coordinat
 - ESP32 DevKit (38 pin): two 1x19 rows, 2.54 mm pitch, rows 25.4 mm apart. Plugged into female
   sockets so it can be removed. Pads 1-19 left row (3V3..5V), 20-38 right row (GND..CLK),
   matching the schematic symbol; USB-C at the bottom (pin 19 / 38 end).
-- KAmod LM2596 step-down: header pins in the 4 corners, ~17.5 mm x ~40.0 mm apart (verify on the
-  real module before ordering). Input end on top: IN- left, IN+ right; output end: OUT- left, OUT+ right.
+- KAmod LM2596 step-down: header pins in the 4 corners, measured ~17.5 x ~40.0 mm. The module sits in
+  a breadboard, so the pins must be on the 2.54 mm grid: 17.78 x 40.64 mm (7 x 16 holes). Holes are
+  1.6 mm so that a module with exactly 17.5 x 40.0 mm still goes in. Input end on top: IN- left, IN+ right; output end: OUT- left, OUT+ right.
 - KAmodTXS0108: 2x10 pins 2.54 mm, rows ~12.3 mm measured -> 12.7 mm (breadboard grid).
 """
 import os
@@ -73,29 +74,31 @@ def devkit():
     pitch, row = 2.54, 25.4
     pads = [pad(i + 1, 0, i * pitch, 1.0, 1.7, name, square=(i == 0)) for i in range(19)]
     pads += [pad(20 + i, row, i * pitch, 1.0, 1.7, name) for i in range(19)]
-    # DevKit board ~28 x 55 mm: module/antenna end above pin 1, USB-C below pin 19 (approximate)
-    body = (-1.3, -6.0, row + 1.3, 18 * pitch + 6.0)
-    court = (body[0] - 0.5, body[1] - 0.5, body[2] + 0.5, body[3] + 2.5)  # USB plug overhang
+    # DevKit board ends ~1 mm beyond the first / last pin (breadboard photos); 1x19 sockets reach 1.3 mm.
+    # The USB-C shell sticks out ~1.5 mm further, so pin 19 belongs within ~3 mm of the board edge.
+    body = (-1.3, -1.3, row + 1.3, 18 * pitch + 1.3)
+    court = (body[0] - 0.5, body[1] - 0.5, body[2] + 0.5, body[3] + 0.5)
     return name, footprint(
         name, "ESP32 DevKitC 38 pin (WROOM-32U), 2x19 pins 2.54 mm, rows 25.4 mm apart; use 1x19 female sockets",
         "ESP32 DevKitC module socket", pads, body, court,
         ref_at=(row / 2, 9 * pitch), val_at=(row / 2, 10 * pitch),
-        notes=[("USB", row / 2, 18 * pitch + 4.0), ("ANT", row / 2, -3.5)])
+        notes=[("USB", row / 2, 18 * pitch - 1.5), ("ANT", row / 2 + 5, 1.5)])
 
 
 def buck():
-    name = "KAmod_LM2596_17.5x40mm"
-    w, h = 17.5, 40.0
-    pads = [pad(1, w, 0, 1.1, 2.0, name, square=True),  # IN+
-            pad(2, 0, 0, 1.1, 2.0, name),               # IN-
-            pad(3, w, h, 1.1, 2.0, name),               # OUT+
-            pad(4, 0, h, 1.1, 2.0, name)]               # OUT-
-    body = (-1.75, -1.5, w + 1.75, h + 1.5)  # ~21 x 43 mm module
+    name = "KAmod_LM2596_17.78x40.64mm"
+    w, h = 17.78, 40.64
+    pads = [pad(1, w, 0, 1.6, 2.6, name, square=True),  # IN+
+            pad(2, 0, 0, 1.6, 2.6, name),               # IN-
+            pad(3, w, h, 1.6, 2.6, name),               # OUT+
+            pad(4, 0, h, 1.6, 2.6, name)]               # OUT-
+    body = (-1.6, -1.4, w + 1.6, h + 1.4)  # ~21 x 43 mm module
     court = (body[0] - 0.5, body[1] - 0.5, body[2] + 0.5, body[3] + 0.5)
     return name, footprint(
-        name, "KAmod LM2596 step-down module, corner header pins 17.5 x 40.0 mm (measured approx.)",
+        name, "KAmod LM2596 step-down module, corner header pins 17.78 x 40.64 mm (7 x 16 breadboard holes), oversize drills",
         "LM2596 buck module", pads, body, court, ref_at=(w / 2, -3), val_at=(w / 2, h + 3),
-        notes=[("IN-", 2.5, 2.5), ("IN+", w - 2.5, 2.5), ("OUT-", 3.0, h - 2.5), ("OUT+", w - 3.0, h - 2.5)])
+        notes=[("IN-", 2.5, 2.5), ("IN+", w - 2.5, 2.5), ("OUT-", 3.0, h - 2.5), ("OUT+", w - 3.0, h - 2.5),
+               ("SET TO 5.1 V FIRST", w / 2, h / 2)])
 
 
 def txs0108():

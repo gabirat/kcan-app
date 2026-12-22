@@ -77,6 +77,9 @@ PT-CAN not needed: the fuel-consumption counter is forwarded to K-CAN.
 - PCB protection (2026-12-21), only parts already at home: series 1N4007 on the 12 V input
   (reverse polarity, ~0.8 V drop, load < 0.2 A). No TVS in stock – LM2596 is rated 40 V input;
   a TVS (e.g. SMBJ/P6KE 24–26 V) would be the next addition. Fuse lives in the fuse tap (1–2 A).
+- PCB rev B (2026-12-22, review of rev A): 99.5 mm wide; DevKit outline corrected (~48 mm, not 58) and USB-C moved
+  to the board edge; buck pins on the breadboard grid with oversize holes; C1/C2 next to the TJA1055 supply pins;
+  GND through pours + stitching vias; TJA1055 BAT series resistor 220 Ω → 1 kΩ (NXP AH0801: 1–2 kΩ).
 - SO-14 → DIP adapter board for prototyping.
 - VCC from the ESP32 devkit 5V pin is only ~4.7 V (diode) – use a step-down at ~5.1 V instead.
 
@@ -260,8 +263,8 @@ wake on CAN:
   reboot the ESP32 (~2 s); the 90 s grace at trip start covers it.
 - Fuse tap: a KL15 fuse (0 V in key position 1, 12 V in position 2), 1–2 A fuse on the ESP32
   branch, tap oriented so both circuits stay fused.
-- To confirm: an unpowered TJA1055 must not load K-CAN while the bus is still awake after the
-  ignition is off (datasheet).
+- An unpowered TJA1055 does not disturb K-CAN while the bus is still awake after the ignition is off
+  (confirmed in the NXP datasheet, features list, 2026-12-22; still watch for it in the car).
 
 ## Open items
 - Advert rate of each phone (`!trace`). Samsung A55 (2026-12-20, 10 cm from the ESP32): locked =

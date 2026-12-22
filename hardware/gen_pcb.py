@@ -27,45 +27,49 @@ KICAD_CLI = os.path.join(KICAD, "bin", "kicad-cli.exe")
 STD_FP = os.path.join(KICAD, "share", "kicad", "footprints")
 
 # ---------------------------------------------------------------- board
-BX0, BY0, BX1, BY1 = 100.0, 100.0, 208.0, 160.0      # outline (mm)
+BX0, BY0, BX1, BY1 = 100.0, 100.0, 199.5, 160.0      # outline (mm); < 100 x 100 = cheapest fab tier
 EDGE_CLEAR = 0.5
 CLEAR = 0.25                                          # copper clearance used by the router
 VIA_D, VIA_DRILL = 0.8, 0.4
-WIDTH = {"+5V": 0.8, "GND": 0.8, "+12V": 0.6, "VIN_RAW": 0.6, "+3V3": 0.5,
+WIDTH = {"+5V": 0.8, "+12V": 1.0, "VIN_RAW": 1.0, "+3V3": 0.5,
          "CANH": 0.4, "CANL": 0.4, "BAT": 0.4}
 SIGNAL_W = 0.3
+BOTTOM_COST = 2.5                                     # keep tracks on top, the bottom is the GND plane
+STITCH = 10.16                                        # pitch of the GND stitching vias
 
 # ref: (library, footprint, x, y, rotation)
 PLACE = {
-    "U1": ("fuelsplit", "ESP32_DevKitC_38_W25.4mm", 110.0, 108.0, 0),     # pad 1 (3V3)
-    "U2": ("fuelsplit", "KAmodTXS0108_2x10_W12.7mm", 153.0, 141.02, 180),  # A side faces U1
-    "U3": ("Package_SO", "SOIC-14_3.9x8.7mm_P1.27mm", 165.0, 124.0, 0),
-    "U4": ("fuelsplit", "KAmod_LM2596_17.5x40mm", 198.5, 139.0, 270),     # input end on the right
+    "U1": ("fuelsplit", "ESP32_DevKitC_38_W25.4mm", 109.4, 111.48, 0),     # pad 1 (3V3); USB at the board edge
+    "U2": ("fuelsplit", "KAmodTXS0108_2x10_W12.7mm", 152.2, 144.5, 180),   # A side faces U1
+    "U3": ("Package_SO", "SOIC-14_3.9x8.7mm_P1.27mm", 161.5, 127.0, 0),
+    "U4": ("fuelsplit", "KAmod_LM2596_17.78x40.64mm", 197.24, 140.2, 270),  # input end on the right
     "J1": ("TerminalBlock_Phoenix", "TerminalBlock_Phoenix_MKDS-1,5-4-5.08_1x04_P5.08mm_Horizontal",
-           202.5, 125.74, 90),   # pin 1 (12 V) at the bottom; wire openings face the board edge
-    "D1": ("Diode_THT", "D_DO-41_SOD81_P10.16mm_Horizontal", 195.0, 135.3, 90),
-    "R1": ("Resistor_THT", "R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal", 188.0, 134.0, 90),
-    "R2": ("Resistor_THT", "R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal", 176.0, 134.0, 180),
-    "R3": ("Resistor_THT", "R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal", 183.5, 134.0, 90),
-    "R4": ("Resistor_THT", "R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal", 179.0, 134.0, 90),
-    "C1": ("Capacitor_THT", "C_Disc_D5.0mm_W2.5mm_P5.00mm", 170.0, 130.5, 0),
-    "C2": ("Capacitor_THT", "C_Disc_D5.0mm_W2.5mm_P5.00mm", 170.0, 116.0, 0),
+           194.0, 127.5, 90),    # pin 1 (12 V) at the bottom; wire openings face the board edge
+    "D1": ("Diode_THT", "D_DO-41_SOD81_P10.16mm_Horizontal", 182.4, 135.3, 90),
+    "R1": ("Resistor_THT", "R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal", 178.2, 134.0, 90),
+    "R2": ("Resistor_THT", "R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal", 169.7, 136.3, 180),
+    "R3": ("Resistor_THT", "R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal", 170.4, 133.0, 90),
+    "R4": ("Resistor_THT", "R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal", 174.2, 134.0, 90),
+    "C1": ("Capacitor_THT", "C_Disc_D5.0mm_W2.5mm_P5.00mm", 166.9, 128.6, 270),   # at U3 VCC (pin 10)
+    "C2": ("Capacitor_THT", "C_Disc_D5.0mm_W2.5mm_P5.00mm", 167.3, 122.4, 90),    # at U3 BAT (pin 14)
 }
 # board-only parts: mounting holes and the antenna-cable tie anchor
 EXTRA = [("H1", "MountingHole", "MountingHole_3.2mm_M3", 104.0, 104.0),
          ("H2", "MountingHole", "MountingHole_3.2mm_M3", 104.0, 156.0),
-         ("H3", "MountingHole", "MountingHole_3.2mm_M3", 204.0, 104.0),
-         ("H4", "MountingHole", "MountingHole_3.2mm_M3", 204.0, 156.0),
-         ("H5", "MountingHole", "MountingHole_2.2mm_M2", 141.0, 104.0),
-         ("H6", "MountingHole", "MountingHole_2.2mm_M2", 147.0, 104.0)]
-SILK = [("FuelSplit K-CAN  rev A", 176.0, 103.5, 0, 1.2),
-        ("ANT cable tie", 144.0, 107.5, 0, 0.8),
-        ("CANH", 194.0, 110.5, 0, 1.0), ("CANL", 194.0, 115.58, 0, 1.0),
-        ("GND", 194.0, 120.66, 0, 1.0), ("12V", 191.5, 125.74, 0, 1.0),
-        ("LISTEN ONLY - never TX", 176.0, 106.0, 0, 0.8)]
+         ("H3", "MountingHole", "MountingHole_3.2mm_M3", 195.0, 104.0),
+         ("H4", "MountingHole", "MountingHole_3.2mm_M3", 195.0, 134.3),
+         ("H5", "MountingHole", "MountingHole_2.2mm_M2", 128.0, 104.0),
+         ("H6", "MountingHole", "MountingHole_2.2mm_M2", 134.0, 104.0)]
+SILK = [("FuelSplit K-CAN  rev B", 162.0, 103.5, 0, 1.2),
+        ("LISTEN ONLY - never TX", 162.0, 106.0, 0, 0.8),
+        ("ANT cable tie", 131.0, 107.5, 0, 0.8),
+        ("CANH", 188.0, 112.26, 0, 1.0), ("CANL", 188.0, 117.34, 0, 1.0),
+        ("GND", 188.0, 122.42, 0, 1.0), ("12V", 188.0, 127.5, 0, 1.0),
+        ("12 V input: fuse 1-2 A", 162.0, 108.2, 0, 0.8)]
+SHOW_VALUE = ["R1", "R2", "R3", "R4", "C1", "C2"]     # value printed inside the part outline
 NET_ORDER = ["ERR_LV", "EN_LV", "STB_LV", "TXD_LV", "RXD_LV", "ERR_HV", "EN_HV", "STB_HV",
              "TXD_HV", "RXD_HV", "CANH", "CANL", "RTH", "RTL", "WAKE", "BAT", "+3V3", "VIN_RAW",
-             "+12V", "+5V", "GND"]
+             "+12V", "+5V"]      # GND: pours + stitching vias only
 
 mm = pcbnew.FromMM
 um = pcbnew.ToMM
@@ -113,7 +117,7 @@ def netlist():
 
 # ---------------------------------------------------------------- router
 G = 0.254
-OX, OY = 110.0, 108.0          # grid origin on a DevKit pad, so 2.54 mm pads sit on the grid
+OX, OY = 109.4, 111.48         # grid origin on a DevKit pad, so 2.54 mm pads sit on the grid
 IX0, IX1 = math.ceil((BX0 - OX) / G), math.floor((BX1 - OX) / G)
 IY0, IY1 = math.ceil((BY0 - OY) / G), math.floor((BY1 - OY) / G)
 DIRS = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
@@ -283,7 +287,7 @@ class Router:
                     continue  # no corner cutting
                 step = 1.4142 if di and dj else 1.0
                 if l == 1:
-                    step *= 1.15
+                    step *= BOTTOM_COST
                 if d != 8 and nd != d:
                     turn = min((nd - d) % 8, (d - nd) % 8)
                     step += 0.4 * turn
@@ -414,8 +418,8 @@ def main():
         t.SetPosition(V(x, y))
         t.SetLayer(pcbnew.F_SilkS)
         t.SetTextSize(pcbnew.VECTOR2I(mm(size), mm(size)))
-        t.SetTextThickness(mm(size * 0.15))
-        if text in ("CANH", "CANL", "GND"):
+        t.SetTextThickness(mm(max(size * 0.15, 0.15)))
+        if text in ("CANH", "CANL", "GND", "12V"):
             t.SetHorizJustify(pcbnew.GR_TEXT_H_ALIGN_RIGHT)
         board.Add(t)
 
@@ -429,10 +433,11 @@ def main():
             if n:
                 own.setdefault(n, []).append(s)
 
-    router = Router(obstacles)
+    # keep +3V3 away from U1 pin 20, so its GND thermal gets its spokes on the top layer
+    router = Router(obstacles + [Shape("circle", None, [0], 134.8, 110.0, 0.9)])
     report = []
     for net in NET_ORDER + [n for n in nets if n not in NET_ORDER]:
-        if net not in own or len(own[net]) < 2 or net.startswith("unconnected"):
+        if net == "GND" or net not in own or len(own[net]) < 2 or net.startswith("unconnected"):
             continue
         w = WIDTH.get(net, SIGNAL_W)
         fails = router.route(net, own[net], w / 2)
@@ -498,8 +503,8 @@ def main():
     for pad in fps["U3"].Pads():
         if pad.GetNumber() == "13":
             pad.SetLocalZoneConnection(pcbnew.ZONE_CONNECTION_FULL)
-    fps["J1"].Reference().SetPosition(V(202.3, 131.5))
-    fps["J1"].Reference().SetTextAngleDegrees(0)
+    place_texts(fps)
+    print("stitching vias:", stitch(board, router, netinfo["GND"]))
 
     pcbnew.SaveBoard(PCB, board)
     # fill the pours on the reloaded board (filling the in-memory board ignored the NPTH holes)
@@ -507,6 +512,48 @@ def main():
     pcbnew.ZONE_FILLER(board).Fill(board.Zones())
     pcbnew.SaveBoard(PCB, board)
     print("wrote", PCB)
+
+
+def stitch(board, router, net):
+    """GND vias on a regular grid (plus next to U3) wherever both layers are free."""
+    blocked = router.blocked(None, VIA_D / 2)     # None: keep clear of the GND pads too
+    n, step = 0, round(STITCH / G)
+    cells = [(i, j) for i in range(IX0 + 6, IX1, step) for j in range(IY0 + 6, IY1, step)]
+    cx, cy = 161.5, 124.46                         # under U3, beside its GND pin (13)
+    cells.insert(0, (round((cx - OX) / G), round((cy - OY) / G)))
+    for i, j in cells:
+        near = [(i + a, j + b) for r in range(4) for a in range(-r, r + 1) for b in range(-r, r + 1)]
+        spot = next((c for c in near if (*c, 0) not in blocked and (*c, 1) not in blocked), None)
+        if not spot:
+            continue
+        v = pcbnew.PCB_VIA(board)
+        v.SetPosition(V(gx(spot[0]), gy(spot[1])))
+        v.SetWidth(mm(VIA_D))
+        v.SetDrill(mm(VIA_DRILL))
+        v.SetNet(net)
+        board.Add(v)
+        n += 1
+    return n
+
+
+def place_texts(fps):
+    """Reference / value positions the footprint defaults get wrong."""
+    def put(t, x, y, rot=0, size=1.0):
+        t.SetPosition(V(x, y))
+        t.SetTextAngleDegrees(rot)
+        t.SetTextSize(pcbnew.VECTOR2I(mm(size), mm(size)))
+        t.SetTextThickness(mm(0.15))
+    put(fps["J1"].Reference(), 190.0, 131.6)
+    put(fps["U4"].Reference(), 160.5, 149.0, 0)
+    put(fps["U2"].Reference(), 145.85, 133.0)
+    for ref, x, y in (("R1", 178.2, 121.9), ("R3", 170.4, 120.9), ("R4", 174.2, 121.9), ("D1", 182.4, 122.8),
+                      ("R2", 172.0, 136.4), ("C1", 164.6, 133.0), ("C2", 167.3, 115.6)):
+        put(fps[ref].Reference(), x, y)
+    for ref in SHOW_VALUE:
+        a, b = [p.GetPosition() for p in sorted(fps[ref].Pads(), key=lambda p: p.GetNumber())]
+        t = fps[ref].Value()
+        t.SetLayer(pcbnew.F_SilkS)
+        put(t, um(a.x + b.x) / 2, um(a.y + b.y) / 2, 90 if a.x == b.x else 0, 0.8)
 
 
 def pts_rect():
