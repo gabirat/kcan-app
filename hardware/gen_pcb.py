@@ -61,7 +61,7 @@ EXTRA = [("H1", "MountingHole", "MountingHole_3.2mm_M3", 104.0, 104.0),
          ("H5", "MountingHole", "MountingHole_2.2mm_M2", 128.0, 104.0),
          ("H6", "MountingHole", "MountingHole_2.2mm_M2", 134.0, 104.0)]
 SILK = [("FuelSplit K-CAN  rev B", 162.0, 103.5, 0, 1.2),
-        ("LISTEN ONLY - never TX", 162.0, 106.0, 0, 0.8),
+        ("Author: gabirat", 162.0, 106.0, 0, 0.8),
         ("ANT cable tie", 131.0, 107.5, 0, 0.8),
         ("CANH", 188.0, 112.26, 0, 1.0), ("CANL", 188.0, 117.34, 0, 1.0),
         ("GND", 188.0, 122.42, 0, 1.0), ("12V", 188.0, 127.5, 0, 1.0),
