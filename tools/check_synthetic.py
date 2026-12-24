@@ -146,9 +146,40 @@ def eval_power_loss(truth, out_after, errs):
     if len(after) != 1 or after[0]["trip"] != 2 or abs(after[0]["fuel_l"] - exp_after) > 0.002 \
             or after[0]["people"] != truth["segments"][0]["people"]:
         errs.append(f"after reboot got {[fmt_seg(s) for s in after]}, expected trip 2 with {exp_after:.4f} L")
+    if "REFUEL detected" in out_after:
+        errs.append("false refuel after the reboot")
     lost = truth["runs"][0]["fuel_l"] - sum(s["fuel_l"] for s in segs)
     print(f"{'PASS' if not errs else 'FAIL'}  power loss    recovered {rec[0]['fuel_l'] if rec else 0:.4f} L, "
           f"lost {lost:.4f} L (checkpoint every {CHECKPOINT_S} s + 3 s off)")
+    for e in errs:
+        print(f"      - {e}")
+    return not errs
+
+
+def check_refuel_power_off(host_test, log, truth, store):
+    """KL15 supply: power goes when the engine stops, the refuel happens unpowered. Boot (a) before
+    cranking, (b) with the engine already running, (c) a reboot after that must not repeat it."""
+    store.mkdir(parents=True, exist_ok=True)
+    r0, r1 = truth["runs"][:2]
+    rf = truth["refuels"][0]
+    errs = []
+
+    def run(*args):
+        return subprocess.run([str(host_test), str(log), "--store", str(store), *map(str, args)],
+                              capture_output=True, text=True, check=True).stdout
+    for name, boot in (("before cranking", r1["crank_t"] - 3), ("engine running", r1["crank_t"] + 3)):
+        run("--stop-at", r0["stop_t"])
+        out = run("--keep", "--start-at", boot, "--stop-at", r1["crank_t"] + 45)
+        got = parse(out + "fuel total: 0 L")["refuels"]
+        if len(got) != 1 or abs(got[0][0] - rf["from_l"]) > 1 or abs(got[0][1] - rf["to_l"]) > 1:
+            errs.append(f"boot {name}: refuels {got}, expected {rf['from_l']} -> {rf['to_l']}")
+        out = run("--keep", "--start-at", r1["crank_t"] + 48)
+        if "REFUEL detected" in out:
+            errs.append(f"boot {name}: refuel detected again after another reboot")
+        tanks = [int(m) for m in re.findall(r"SEGMENT #\d+ trip \d+ people=0x[0-9a-f]+ tank (\d+)", out)]
+        if not tanks or set(tanks) != {1}:
+            errs.append(f"boot {name}: segments after the refuel in tanks {tanks}, expected 1")
+    print(f"{'PASS' if not errs else 'FAIL'}  refuel, power off")
     for e in errs:
         print(f"      - {e}")
     return not errs
@@ -182,7 +213,9 @@ def main():
         failed += bool(errs)
     log, truth = gen_log.generate("highway_wrap", a.out, tpl, seed=a.seed, minimal=a.minimal)
     failed += not check_power_loss(a.host_test.resolve(), log, truth, a.out / "store")
-    total = len(gen_log.SCENARIOS) + 1
+    log, truth = gen_log.generate("refuel", a.out, tpl, seed=a.seed, minimal=a.minimal)
+    failed += not check_refuel_power_off(a.host_test.resolve(), log, truth, a.out / "store")
+    total = len(gen_log.SCENARIOS) + 2
     print(f"{total - failed}/{total} checks pass")
     sys.exit(1 if failed else 0)
 

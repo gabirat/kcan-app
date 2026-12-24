@@ -24,3 +24,6 @@ platformio-device-monitor-*.log
 
 # Python virtualenv
 .venv/
+
+# raw car recordings (tools/car_log.py): copy the useful ones to logs/
+car-logs/

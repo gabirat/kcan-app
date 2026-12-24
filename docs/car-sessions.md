@@ -15,6 +15,9 @@ The car is parked outdoors (no garage). Sessions must be short, planned, and bat
 - Connect order: power the logger, then GND → CAN L → CAN H. The first seconds after the bus
   wakes may show ERR LOW and no frames; it settles by itself.
 
+- With `env:car` (2026-12-24): `.venv/Scripts/python tools/car_log.py` on the laptop records all
+  frames to `car-logs/` while the trip tracking runs as usual; typed text + Enter = marker.
+
 ## Battery protection (car battery drained to 9 V on 2026-12-12)
 - Measure before starting: ≥ 12.4 V. Stop below ~12.2 V with engine off.
 - Doors closed, interior light off; keep engine-off time short; record mostly with the engine
@@ -70,6 +73,7 @@ Run `pio device monitor`; `!poll log` prints every name request, `!people` the s
   - [ ] ignition on, engine off: hotspot + page work, a refuel amount can be entered;
   - [ ] K-CAN still fine for the other modules after the ignition is off, with the ESP32
         unpowered (no errors on the dashboard / radio).
+- [ ] Refuel with the ESP32 unpowered: detected within ~10 s of the next power-up?
 - [ ] Web page in the car: captive portal pops up (Android + iPhone), a real refuel detected and
       shown, payment entered, balances.
 - [ ] Phone on the hotspot (desk, 2026-12-20): detected only ~140 s after scanning started (name

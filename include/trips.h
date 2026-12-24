@@ -49,7 +49,8 @@ struct Segment {
   uint32_t fuelUl;     // 0x1D0 counter units (assumed ul)
   uint32_t durationS;
   uint8_t  endReason;  // SegEnd
-  uint8_t  pad[3];
+  uint8_t  tankL;      // litres in the tank at the end (0x330 byte 3); 0 = unknown / older record
+  uint8_t  pad[2];
 };
 
 struct Refuel {
@@ -175,6 +176,7 @@ class TripTracker {
     hasPending_ = false;
     synced_ = false;
     nextSeq_ = 1; trip_ = 0; tank_ = 0;
+    lastTankL_ = 0;
     store_.forEach(&TripTracker::scanRecord, this);
     Record r;
     if (store_.loadOpen(r) && r.type == REC_SEGMENT) {
@@ -185,6 +187,7 @@ class TripTracker {
         logSegment(0, r.u.seg, "RECOVERED SEGMENT");
         nextSeq_ = r.u.seg.seq + 1;
         if (r.u.seg.trip > trip_) trip_ = r.u.seg.trip;
+        if (r.u.seg.tankL) lastTankL_ = r.u.seg.tankL;
       }
     }
     store_.clearOpen();
@@ -207,6 +210,7 @@ class TripTracker {
     uint64_t t = st.lastT;
     if (!synced_) {                                   // first frame after boot
       resync(st);
+      lastRefuels_ = 0;                               // this very frame may have detected one
       synced_ = true;
     }
     if (st.fuelTotalUl < lastFuel_ || t + 1000000ULL < lastT_) {   // decoder was reset
@@ -215,12 +219,14 @@ class TripTracker {
     }
     if (st.kombiValid) {
       lastOdo_ = st.odoRaw;
+      if (st.tankL) lastTankL_ = st.tankL;
       if (open_ && seg_.odoStart == 0) seg_.odoStart = st.odoRaw;
     }
     if (st.refuelCount != lastRefuels_) {
       lastRefuels_ = st.refuelCount;
       Record r = makeRecord(REC_REFUEL);
       r.u.ref.tank = ++tank_;
+      if (open_) seg_.tank = tank_;                   // found just after boot, engine already on
       r.u.ref.odo = lastOdo_;
       r.u.ref.fromL = st.refuelFromL;
       r.u.ref.toL = st.refuelToL;
@@ -262,6 +268,7 @@ class TripTracker {
   uint32_t presence() const { return people_; }
   uint32_t tank() const { return tank_; }
   uint32_t trip() const { return trip_; }
+  uint8_t  lastTankL() const { return lastTankL_; }   // survives a power-off; 0 = unknown
 
   // The open segment as it would be closed now (live display); false when no trip is open.
   bool liveSegment(Segment& out) const {
@@ -277,6 +284,7 @@ class TripTracker {
     r.u.ref.tank = ++tank_;
     r.u.ref.odo = lastOdo_;
     r.u.ref.manual = 1;
+    r.u.ref.toL = lastTankL_;                         // so the next boot does not detect it again
     sealRecord(r);
     store_.append(r);
     log_("[%7.1fs] TANK #%lu starts (entered manually)\n", lastT_ / 1e6, (unsigned long)tank_);
@@ -292,6 +300,7 @@ class TripTracker {
   bool synced_ = false;
   uint64_t lastFuel_ = 0, lastT_ = 0, lastFuelT_ = 0;
   uint32_t lastOdo_ = 0, lastRefuels_ = 0;
+  uint8_t  lastTankL_ = 0;
 
   bool open_ = false, ranInTrip_ = false, firstSeg_ = false;
   Segment seg_{};
@@ -313,8 +322,10 @@ class TripTracker {
     if (r.type == REC_SEGMENT) {
       if (r.u.seg.seq >= self->nextSeq_) self->nextSeq_ = r.u.seg.seq + 1;
       if (r.u.seg.trip > self->trip_) self->trip_ = r.u.seg.trip;
+      if (r.u.seg.tankL) self->lastTankL_ = r.u.seg.tankL;
     } else if (r.type == REC_REFUEL && r.u.ref.tank > self->tank_) {
       self->tank_ = r.u.ref.tank;
+      self->lastTankL_ = r.u.ref.toL;
     }
   }
 
@@ -354,6 +365,7 @@ class TripTracker {
     s.odoEnd = odo;
     s.durationS = (uint32_t)((t - segStartT_) / 1000000ULL);
     s.endReason = reason;
+    s.tankL = lastTankL_;
     return s;
   }
 

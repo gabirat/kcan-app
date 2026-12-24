@@ -115,6 +115,8 @@ tests/ledger_test.cpp Unit tests for ledger.h (split, rounding, corrections, del
 tools/embed_page.py   PlatformIO pre-script: gzips web_page.h -> include/web_page_gz.h (git-ignored)
 tools/web_host.cpp    The web page + API on the PC (WSL), fed from a log: fastest way to work on the UI
 tools/replay.py       Streams a candump log to the ESP32 (env:replay) over USB at N× speed
+tools/car_log.py      Records raw K-CAN from env:car on a laptop (`!log on`) to car-logs/ (git-ignored),
+                      typed text = marker, !command = sent to the ESP32; resumes after a reboot
 tools/host_test.cpp   Runs CarDecoder over a log on the PC (fastest feedback loop)
 tools/gen_log.py      Synthetic scenario logs (drive, multi-start, refuel, wrap) + ground-truth JSON
 tools/check_synthetic.py  Generates all scenarios, runs host_test, compares with the ground truth
@@ -157,7 +159,7 @@ simulate a power loss / reboot mid-log.
 
 On the owner's PC g++ lives in WSL (`Ubuntu-24.04`). Synthetic scenarios (regression check of the decoder):
 ```bash
-python3 tools/check_synthetic.py           # builds ./host_test if missing; expect 7/7 PASS
+python3 tools/check_synthetic.py           # builds ./host_test if missing; expect 8/8 PASS
 python tools/gen_log.py --all              # only write logs/synthetic/*.log (+ .expected.json) for replay
 ```
 Synthetic logs model only the decoded IDs (0AA, 130, 1D0, 330); every other ID is looped from the

@@ -261,6 +261,10 @@ wake on CAN:
   idle). The page only works with the key in position 2 (ignition on, engine off is enough), so
   the refuel amount is entered before the key comes out, or at the next start. A cranking dip may
   reboot the ESP32 (~2 s); the 90 s grace at trip start covers it.
+- Refuel with the power off: the tank level is stored with every segment and checkpoint
+  (`Segment.tankL`) and compared after boot. 0x330 comes only every ~10 s, so for 60 s after the
+  first one the jump counts with the engine already running too; the open segment then moves to
+  the new tank. Until 2026-12-24 the level was only in RAM and such a refuel was missed.
 - Fuse tap: a KL15 fuse (0 V in key position 1, 12 V in position 2), 1–2 A fuse on the ESP32
   branch, tap oriented so both circuits stay fused.
 - An unpowered TJA1055 does not disturb K-CAN while the bus is still awake after the ignition is off

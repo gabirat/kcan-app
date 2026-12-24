@@ -19,6 +19,7 @@
 //   !trace [S] [all]    list all advertisers heard for S s (scan on); all = log every advert
 //   !bonds [RPA]        stored BLE bonds (raw IRKs)  !adopt ID RPA NAME  person from a stored bond
 //   !scan on|off        live BLE scanning (replay)   !dump        stored trips
+//   !log on|off         stream every K-CAN frame as candump (car; tools/car_log.py records it)
 //   !wipe               delete stored trips          !stats       link / timing stats
 #include <Arduino.h>
 #include <BLE.h>
@@ -69,6 +70,8 @@ FuelApp app(store, devLog);
 
 uint32_t slowUpdates = 0, maxUpdateUs = 0;   // app.frame() > 2 ms = flash write stall
 uint64_t lastFrameWallUs = 0;                // esp_timer when the last frame was handled
+
+bool rawLog = false;                         // !log on: candump of every frame over USB
 
 void onFrame(const Frame& f) {
   uint32_t t0 = micros();
@@ -966,6 +969,9 @@ void handleCommand(char* s) {
     snprintf(wifiPass, sizeof wifiPass, "%s", np);
     devLog("# Wi-Fi password %s\n", wifiSavePass(wifiPass) ? "saved" : "NOT SAVED");
     if (apOn) { apStop(); apStart(); }
+  } else if (!strcmp(s, "!log on") || !strcmp(s, "!log off")) {
+    rawLog = s[6] == 'n';
+    devLog("# frame log %s\n", rawLog ? "on" : "off");
   } else if (!strcmp(s, "!poll log") || !strcmp(s, "!poll quiet")) {
     pollLog = s[6] == 'l';
   } else if (!strncmp(s, "!name ", 6)) {
@@ -1080,6 +1086,22 @@ bool canBegin() {
   return twai_driver_install(&g, &t, &f) == ESP_OK && twai_start() == ESP_OK;
 }
 
+// candump line; also "(t) presence MASK" when it changes, so the log can be replayed as is.
+// ~150 frames/s x 35 B = 5 KB/s of the 92 KB/s link.
+void logFrame(const Frame& f) {
+  static uint32_t shownMask = 0;
+  unsigned long sec = f.t_us / 1000000ULL, us = f.t_us % 1000000ULL;
+  char b[64];
+  int n = snprintf(b, sizeof b, "(%lu.%06lu) can0 %03lX#", sec, us, (unsigned long)f.id);
+  for (int i = 0; i < f.len; i++) n += snprintf(b + n, sizeof b - n, "%02X", f.data[i]);
+  b[n++] = '\n';
+  Serial.write((const uint8_t*)b, n);
+  if (app.presentMask() != shownMask) {
+    shownMask = app.presentMask();
+    devLog("(%lu.%06lu) presence %lX\n", sec, us, (unsigned long)shownMask);
+  }
+}
+
 bool canPoll() {                         // one frame; false when the queue is empty
   twai_message_t m;
   if (twai_receive(&m, 0) != ESP_OK) return false;
@@ -1088,6 +1110,7 @@ bool canPoll() {                         // one frame; false when the queue is e
   f.id = m.identifier;
   f.len = m.data_length_code > 8 ? 8 : m.data_length_code;
   memcpy(f.data, m.data, 8);
+  if (rawLog) logFrame(f);
   onFrame(f);
   return true;
 }

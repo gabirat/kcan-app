@@ -79,6 +79,8 @@ struct CarState {
   uint8_t  tankL = 0;
   uint16_t rangeKm = 0;
   uint8_t  tankAtStop = 0;       // tank level when the engine last stopped (refuel detection)
+  bool     tankFromFlash = false;   // tankAtStop comes from before the last power-off (setTankBefore)
+  uint64_t kombiFirstT = 0;      // first 0x330 since boot
   uint32_t refuelCount = 0;      // refuels detected since boot
   uint8_t  refuelFromL = 0, refuelToL = 0;   // last refuel
   // housekeeping
@@ -103,6 +105,15 @@ class CarDecoder {
   }
 
   double fuelLitres() const { return st.fuelTotalUl / 1e6; }
+
+  // Tank level stored before the power went off (0 = unknown). 0x330 comes only every ~10 s, so
+  // after a refuel with the power off the first level may arrive with the engine already running:
+  // for kBootTankUs after the first 0x330 a jump against this level counts then too.
+  static constexpr uint64_t kBootTankUs = 60000000ULL;
+  void setTankBefore(uint8_t litres) {
+    st.tankAtStop = litres;
+    st.tankFromFlash = litres != 0;
+  }
 
   void handle(const Frame& f) {
     if (st.lastT && f.t_us + 1000000ULL < st.lastT) {   // time jumped back >1 s: replay restarted
@@ -155,16 +166,21 @@ class CarDecoder {
           st.odoRaw  = f.data[0] | (f.data[1] << 8) | ((uint32_t)f.data[2] << 16);
           st.tankL   = f.data[3];
           st.rangeKm = (f.data[6] | (f.data[7] << 8)) >> 4;
-          if (!st.kombiValid) st.tankAtStop = st.tankL;
+          if (!st.kombiValid) {
+            if (!st.tankFromFlash) st.tankAtStop = st.tankL;
+            st.kombiFirstT = f.t_us;
+          }
           st.kombiValid = true;
-          // Refuel: tank clearly higher than when the engine stopped, engine off
-          if (!st.running && st.tankAtStop && st.tankL >= st.tankAtStop + 5) {
+          if (f.t_us > st.kombiFirstT + kBootTankUs) st.tankFromFlash = false;
+          // Refuel: tank clearly higher than when the engine stopped, engine off (or just booted)
+          if ((!st.running || st.tankFromFlash) && st.tankAtStop && st.tankL >= st.tankAtStop + 5) {
             log_("[%7.1fs] REFUEL detected: %u L -> %u L (+%u L)\n", f.t_us / 1e6,
                  st.tankAtStop, st.tankL, st.tankL - st.tankAtStop);
             st.refuelCount++;
             st.refuelFromL = st.tankAtStop;
             st.refuelToL = st.tankL;
             st.tankAtStop = st.tankL;
+            st.tankFromFlash = false;
           }
         }
         break;
@@ -193,7 +209,10 @@ class CarDecoder {
     } else if (!now && st.running) {
       log_("[%7.1fs] ENGINE STOPPED - this run: %.4f L\n", f.t_us / 1e6,
            (st.fuelTotalUl - st.fuelRunStartUl) / 1e6);
-      st.tankAtStop = st.tankL;
+      if (st.kombiValid) {               // else keep the level from before the power-off
+        st.tankAtStop = st.tankL;
+        st.tankFromFlash = false;
+      }
     }
     st.running = now;
   }

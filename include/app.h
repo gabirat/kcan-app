@@ -23,6 +23,7 @@ class FuelApp {
     presence.reset();
     poller.reset();
     trips.begin();
+    car.setTankBefore(trips.lastTankL());            // refuel while the power was off
   }
 
   void resetCar() { car = CarDecoder(log_); }
